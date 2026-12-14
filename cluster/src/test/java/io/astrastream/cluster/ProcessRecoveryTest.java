@@ -4,6 +4,7 @@ import io.astrastream.broker.client.BrokerClient;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
@@ -21,7 +22,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ProcessRecoveryTest {
     @TempDir Path dir;
-    private record Child(Process process, StringBuffer transcript, Thread reader) { }
+    private record Child(Process process, StringBuffer transcript, StringBuffer stderr,
+                         Thread reader, Thread errorReader, Path data, int peer) { }
 
     @Test void threeJvmProcessesRecoverWriteWithNoAckAfterLeaderIsKilled() throws Exception {
         var addresses = ClusterIntegrationTest.addresses();
@@ -226,7 +228,17 @@ class ProcessRecoveryTest {
         });
     }
 
-    @Test void tenThousandEventsAcrossTwoPartitionsAndLeaderRestart() throws Exception {
+    static java.util.stream.IntStream completeRuns() {
+        return java.util.stream.IntStream.rangeClosed(1, System.getProperty("os.name").startsWith("Windows") ? 5 : 1);
+    }
+
+    @ParameterizedTest(name = "10k durable run {0}")
+    @MethodSource("completeRuns")
+    void tenThousandEventsAcrossTwoPartitionsAndLeaderRestart(int attempt) throws Exception {
+        System.out.printf("full-load run=%d java=%s os=%s fs=%s cpus=%d threads=rx4/tx8/tick1 "
+                        + "tickMs=35 electionMs=1500..3000 peerTimeoutMs=1000%n",
+                attempt, System.getProperty("java.runtime.version"), System.getProperty("os.name"),
+                java.nio.file.Files.getFileStore(dir).type(), Runtime.getRuntime().availableProcessors());
         var addresses = ClusterIntegrationTest.addresses();
         String peers = String.join(",", addresses.entrySet().stream()
                 .map(e -> e.getKey() + "=127.0.0.1:" + e.getValue().getPort()).toList());
@@ -245,8 +257,9 @@ class ProcessRecoveryTest {
                 }
                 int first = leader(ports, 0);
                 int second = leader(ports, 1);
-                round(workers, new int[]{ports.get(first), ports.get(second)}, 0, expected, samples, errors, timeouts, ports, nodes);
+                round(workers, new int[]{ports.get(first), ports.get(second)}, 0, 5000, 8, expected, samples, errors, timeouts, ports, nodes);
                 verifyPartition(new ClusterClient("127.0.0.1", ports.get(first)), ports.get(first), 0, 2500, expected, true);
+                collectDiagnostics(Map.of(first, nodes.get(first)), ports, "before planned stop");
                 long failedAt = System.nanoTime();
                 stop(nodes.remove(first));
                 ports.remove(first);
@@ -257,7 +270,7 @@ class ProcessRecoveryTest {
                 }
                 long recovered = System.nanoTime() - failedAt;
                 int other = leader(ports, 1);
-                round(workers, new int[]{ports.get(successor), ports.get(other)}, 5000, expected, samples, errors, timeouts, ports, nodes);
+                round(workers, new int[]{ports.get(successor), ports.get(other)}, 5000, 5000, 8, expected, samples, errors, timeouts, ports, nodes);
                 verifyPartition(null, ports.get(successor), 0, 5000, expected, true);
                 verifyPartition(null, ports.get(other), 1, 5000, expected, true);
 
@@ -271,16 +284,53 @@ class ProcessRecoveryTest {
                         verifyPartition(local, port, p, 5000, expected, false);
                     }
                 }
+                collectDiagnostics(nodes, ports, "after convergence");
                 assertEquals(10000, expected.size());
                 assertEquals(0, errors.get());
                 assertEquals(0, timeouts.get());
                 java.util.Arrays.sort(samples);
                 double average = java.util.Arrays.stream(samples).average().orElseThrow() / 1e6;
                 System.out.printf(java.util.Locale.ROOT,
-                        "load attempts=10000 acks=%d consumedLogical=10000 replicaRecordsRead=30000 meanMs=%.3f p95Ms=%.3f "
+                        "load attempts=10000 run=%d acks=%d consumedLogical=10000 replicaRecordsRead=30000 meanMs=%.3f p95Ms=%.3f "
                                 + "p99Ms=%.3f errors=%d timeouts=%d recoveryMs=%.3f totalMs=%.3f%n",
-                        expected.size(), average, samples[9499] / 1e6, samples[9899] / 1e6,
+                        attempt, expected.size(), average, samples[9499] / 1e6, samples[9899] / 1e6,
                         errors.get(), timeouts.get(), recovered / 1e6, (System.nanoTime() - started) / 1e6);
+            } finally {
+                for (Child node : nodes.values()) stop(node);
+            }
+        }
+    }
+
+    @ParameterizedTest(name = "128 event diagnostic, {0} clients")
+    @ValueSource(ints = {1, 2, 4, 8})
+    void measureSmallLoadAtEachConcurrency(int clients) throws Exception {
+        var addresses = ClusterIntegrationTest.addresses();
+        String peers = String.join(",", addresses.entrySet().stream()
+                .map(e -> e.getKey() + "=127.0.0.1:" + e.getValue().getPort()).toList());
+        Map<Integer, Child> nodes = new HashMap<>();
+        Map<Integer, Integer> ports = new HashMap<>();
+        var expected = new java.util.concurrent.ConcurrentHashMap<Long, Integer>();
+        var errors = new AtomicInteger();
+        var timeouts = new AtomicInteger();
+        var samples = new long[128];
+        try (var workers = Executors.newFixedThreadPool(clients)) {
+            try {
+                for (int i = 1; i <= 3; i++) {
+                    nodes.put(i, start(i, peers, -1, "", 2));
+                    ports.put(i, awaitPort(nodes.get(i)));
+                }
+                var leaders = new int[]{ports.get(leader(ports, 0)), ports.get(leader(ports, 1))};
+                round(workers, leaders, 0, 128, clients, expected, samples, errors, timeouts, ports, nodes);
+                int used = clients == 1 ? 1 : 2;
+                for (int p = 0; p < used; p++)
+                    verifyPartition(null, leaders[p], p, 128 / used, expected, true);
+                assertEquals(128, expected.size());
+                java.util.Arrays.sort(samples);
+                System.out.printf(java.util.Locale.ROOT,
+                        "small-load clients=%d acks=%d meanMs=%.3f p95Ms=%.3f maxMs=%.3f errors=%d timeouts=%d%n",
+                        clients, expected.size(), java.util.Arrays.stream(samples).average().orElseThrow() / 1e6,
+                        samples[121] / 1e6, samples[127] / 1e6, errors.get(), timeouts.get());
+                collectDiagnostics(nodes, ports, "small load clients=" + clients);
             } finally {
                 for (Child node : nodes.values()) stop(node);
             }
@@ -298,22 +348,22 @@ class ProcessRecoveryTest {
         fail("Replica did not reach 5000 records in partition " + partition);
     }
 
-    private static void round(java.util.concurrent.ExecutorService workers, int[] ports, int first,
+    private static void round(java.util.concurrent.ExecutorService workers, int[] ports, int first, int count, int clients,
                               Map<Long, Integer> expected, long[] samples, AtomicInteger errors,
                               AtomicInteger timeouts, Map<Integer, Integer> allPorts,
                               Map<Integer, Child> nodes) throws Exception {
         var snapshotTaken = new java.util.concurrent.atomic.AtomicBoolean();
         var snapshotFinished = new java.util.concurrent.CountDownLatch(1);
-        var ready = new java.util.concurrent.CountDownLatch(8);
+        var ready = new java.util.concurrent.CountDownLatch(clients);
         var tasks = new java.util.ArrayList<java.util.concurrent.Future<Void>>();
-        for (int worker = 0; worker < 8; worker++) {
+        for (int worker = 0; worker < clients; worker++) {
             int lane = worker;
             tasks.add(workers.submit(() -> {
                 int partition = lane % 2;
                 try (var client = new BrokerClient("127.0.0.1", ports[partition], 3000, 10000, 8 << 20)) {
                     ready.countDown();
                     assertTrue(ready.await(10, TimeUnit.SECONDS));
-                    for (int i = first + lane; i < first + 5000; i += 8) {
+                    for (int i = first + lane; i < first + count; i += clients) {
                         var value = java.nio.ByteBuffer.allocate(4).putInt(i).array();
                         long start = System.nanoTime();
                         long offset = client.produce("events", partition, null, value).offset();
@@ -363,12 +413,14 @@ class ProcessRecoveryTest {
     private static void logLoadFailure(int wave, int lane, Map<Long, Integer> expected,
                                        Map<Integer, Integer> ports, Map<Integer, Child> nodes, Exception ex) {
         System.err.printf("load failure waveStart=%d lane=%d acks=%d error=%s%n", wave, lane, expected.size(), ex);
+        reportProcesses(nodes, ports, "first load failure");
         for (int partition = 0; partition < 2; partition++) {
             final int p = partition;
             long maxAck = expected.keySet().stream().filter(k -> (k >>> 32) == p)
                     .mapToLong(k -> k & 0xffffffffL).max().orElse(-1);
             System.err.printf("partition=%d lastAck=%d%n", p, maxAck);
             for (var e : ports.entrySet()) {
+                if (!nodes.get(e.getKey()).process().isAlive()) continue;
                 try {
                     var status = new ClusterClient("127.0.0.1", e.getValue()).status("events", p);
                     System.err.printf("node=%d partition=%d %s%n", e.getKey(), p, status);
@@ -377,10 +429,11 @@ class ProcessRecoveryTest {
                 }
             }
         }
+        collectDiagnostics(nodes, ports, "failure-time sample");
         for (var node : nodes.entrySet()) {
             var tail = node.getValue().transcript().toString().lines().filter(line -> !line.startsWith("READY ")).toList();
             System.err.printf("node=%d child output: %s%n", node.getKey(),
-                    String.join(System.lineSeparator(), tail.subList(Math.max(0, tail.size() - 40), tail.size())));
+                    String.join(System.lineSeparator(), tail.subList(Math.max(0, tail.size() - 60), tail.size())));
         }
     }
 
@@ -426,38 +479,92 @@ class ProcessRecoveryTest {
     }
 
     private Child start(int node, String peers, int hit, String stage, int partitions) throws IOException {
-        var java = ProcessHandle.current().info().command().orElseThrow();
+        var javaCommand = ProcessHandle.current().info().command().orElseThrow();
         var cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        var builder = new ProcessBuilder(java, "-cp", cp, ProcessProbe.class.getName(), Integer.toString(hit), stage, partitions == 2 ? "load" : "default")
-                .redirectErrorStream(true);
+        var data = dir.resolve("data-" + node);
+        int peer = Integer.parseInt(java.util.Arrays.stream(peers.split(",")).filter(a -> a.startsWith(node + "="))
+                .findFirst().orElseThrow().split(":")[1]);
+        var builder = new ProcessBuilder(javaCommand, "-cp", cp, ProcessProbe.class.getName(), Integer.toString(hit),
+                stage, partitions == 2 ? "load" : "default");
         builder.environment().putAll(Map.of("ASTRA_NODE", Integer.toString(node), "ASTRA_PEERS", peers, "ASTRA_DATA",
-                dir.resolve("data-" + node).toString(), "ASTRA_PORT", "0", "ASTRA_HOST", "127.0.0.1",
+                data.toString(), "ASTRA_PORT", "0", "ASTRA_HOST", "127.0.0.1",
                 "ASTRA_PEER_BIND", "127.0.0.1", "ASTRA_TOPICS", "events:" + partitions, "ASTRA_CLUSTER_KEY", "00".repeat(32)));
         Process process = builder.start();
-        StringBuffer transcript = new StringBuffer();
-        Thread reader = Thread.ofPlatform().daemon().name("raft-process-transcript-" + node).start(() -> {
-            try (var lines = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+        StringBuffer transcript = new StringBuffer(), stderr = new StringBuffer();
+        Thread reader = readPipe(process.getInputStream(), transcript, "stdout-" + node);
+        Thread errorReader = readPipe(process.getErrorStream(), stderr, "stderr-" + node);
+        return new Child(process, transcript, stderr, reader, errorReader, data, peer);
+    }
+
+    private static Thread readPipe(java.io.InputStream stream, StringBuffer transcript, String label) {
+        return Thread.ofPlatform().daemon().name("raft-process-" + label).start(() -> {
+            try (var lines = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
                 for (String line; (line = lines.readLine()) != null; ) transcript.append(line).append('\n');
             } catch (IOException ex) {
                 transcript.append("pipe ended: ").append(ex.getMessage()).append('\n');
             }
         });
-        return new Child(process, transcript, reader);
+    }
+
+    private static void reportProcesses(Map<Integer, Child> nodes, Map<Integer, Integer> ports, String when) {
+        nodes.forEach((id, child) -> {
+            boolean alive = child.process().isAlive();
+            System.err.printf("process checkpoint=%s node=%d pid=%d alive=%b exit=%s public=%s peer=%d stdout=%s stderr=%s%n",
+                    when, id, child.process().pid(), alive,
+                    child.process().isAlive() ? "running" : child.process().exitValue(),
+                    ports.get(id), child.peer(), lastLine(child.transcript()), lastLine(child.stderr()));
+            if (!alive) System.err.println(child.stderr());
+        });
+    }
+
+    private static String lastLine(StringBuffer buffer) {
+        return buffer.toString().lines().reduce((first, last) -> last).orElse("<none>");
+    }
+
+    private static void collectDiagnostics(Map<Integer, Child> nodes, Map<Integer, Integer> ports, String phase) {
+        reportProcesses(nodes, ports, phase);
+        var pending = new java.util.ArrayList<Child>();
+        for (var node : nodes.values()) {
+            if (!node.process().isAlive()) continue;
+            try {
+                java.nio.file.Files.deleteIfExists(node.data().resolve("diagnostic.done"));
+                java.nio.file.Files.writeString(node.data().resolve("diagnostic.request"), phase);
+                pending.add(node);
+            } catch (IOException ex) { System.err.println("diagnostic signal unavailable: " + ex); }
+        }
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        try {
+            while (System.nanoTime() < end && pending.stream().anyMatch(node -> node.process().isAlive()
+                    && !java.nio.file.Files.exists(node.data().resolve("diagnostic.done")))) Thread.sleep(50);
+        } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+        for (var node : pending) {
+            boolean complete = java.nio.file.Files.exists(node.data().resolve("diagnostic.done"));
+            System.out.printf("diagnostic phase=%s pid=%d complete=%b%n", phase, node.process().pid(), complete);
+            node.transcript().toString().lines().filter(line -> line.startsWith("rpc-metrics") || line.startsWith("jfr ")
+                    || line.contains(" cpuMs=")).forEach(System.out::println);
+        }
     }
 
     private int awaitPort(Child child) throws Exception {
         ClusterIntegrationTest.until(() -> !child.process().isAlive() ||
                 child.transcript().toString().lines().anyMatch(s -> s.startsWith("READY ")));
-        assertTrue(child.process().isAlive(), child.transcript()::toString);
+        assertTrue(child.process().isAlive(), () -> "pid=" + child.process().pid()
+                + " exit=" + child.process().exitValue() + "\n" + child.transcript() + "\n" + child.stderr());
         return child.transcript().toString().lines().filter(s -> s.startsWith("READY ")).findFirst()
                 .map(s -> Integer.parseInt(s.substring(6))).orElseThrow();
     }
 
     private static void stop(Child child) throws Exception {
         Process process = child.process();
-        if (process.isAlive()) process.destroyForcibly();
+        boolean requested = process.isAlive();
+        if (requested) process.destroyForcibly();
         assertTrue(process.waitFor(10, TimeUnit.SECONDS));
         child.reader().join(5000);
+        child.errorReader().join(5000);
         assertFalse(child.reader().isAlive());
+        assertFalse(child.errorReader().isAlive());
+        System.out.printf("child exit pid=%d forcedByTest=%b code=%d stdout=%s stderr=%s%n",
+                process.pid(), requested, process.exitValue(), lastLine(child.transcript()), lastLine(child.stderr()));
+        if (!requested) System.err.println(child.stderr());
     }
 }

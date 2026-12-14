@@ -53,3 +53,21 @@ A medida de rede é tempo total aguardando a resposta do serviço no mesmo host,
 O teste `blockedPartitionMonitorDoesNotPreventAnotherPartitionFromReplicating` bloqueia o monitor da partição 0 no nó que lidera a partição 1, observa a thread de agendamento efetivamente bloqueada e publica um evento na partição 1. Com o scheduler antigo o quorum não responde a essa publicação. A correção dá a cada partição uma tarefa periódica independente em um pool de tamanho limitado pelo número de partições (máximo de 16). Mantém o atraso fixo por partição, uma única tarefa por grupo, o limite de RPCs em voo, os prazos e todas as escritas duráveis. O teste exige ACK enquanto a primeira partição segue bloqueada e confirma o valor nas três réplicas depois.
 
 Essa correção elimina o bloqueio cruzado demonstrado, não elimina contenção ou disco lento dentro de uma mesma partição. Ainda é necessário obter a bateria Linux/Compose e cinco execuções completas no Windows com a correção; o resultado 2/5 da referência não aprova a fase.
+
+## Revalidação com o agendamento isolado
+
+Commit de código `5980bd88c597fbd8a952096acd0b74369f3afc5e`. [Linux do PR](https://github.com/Vitorcostalv/astrastream/actions/runs/49366821428/job/151928674274): 107 testes e Compose aprovados; 10.000 eventos confirmados, 30.000 registros lidos nas três réplicas, p95 de 74,869 ms e 2.184,436 ms da queda planejada à leitura com quorum. O Linux do push também passou.
+
+| Tentativa | [Windows do PR](https://github.com/Vitorcostalv/astrastream/actions/runs/49366821428/job/151928674700) | [Windows do push](https://github.com/Vitorcostalv/astrastream/actions/runs/49366802907/job/151928608284) |
+| --- | --- | --- |
+| 1 | Recusa após 4.284 ACKs | Recusa após 4.655 ACKs |
+| 2 | Recusa após 1.655 ACKs | Recusa após 44 ACKs |
+| 3 | Recusa após 12 ACKs | 10.000 ACKs, p95 428,633 ms |
+| 4 | Recusa após 12 ACKs | 10.000 ACKs, p95 407,870 ms |
+| 5 | 10.000 ACKs, p95 770,251 ms | 10.000 ACKs, p95 432,859 ms |
+
+As quatro execuções concluídas nas duas baterias validaram 30.000 registros nas réplicas, sem offsets duplicados nem perda de registros confirmados. As seis recusas foram `NOT_LEADER` antes da queda planejada. As cargas menores do PR confirmaram 128 eventos em cada cenário; p95 de 91,994 / 182,305 / 434,042 / 761,873 ms (1/2/4/8 clientes). As corridas do PR e push são independentes; não foram agregadas como uma aprovação nem comparadas como benchmark controlado.
+
+No PR, tentativa 3, um worker esperou **2.255 ms** pelo monitor em `RaftGroup.reply`; o agendador aguardou **2.912 ms** em `RaftGroup.tick` e o intervalo máximo entre envios da partição 1 foi **2.892 ms**. Esses eventos confirmam contenção mesmo com agendamento separado, mas os agregados não identificam qual espera disparou uma eleição específica. Na tentativa 4, a partição 0 manteve quorum no termo 1 quando a partição 1 já estava no termo 3 sem líder conhecido. Isso é compatível com o isolamento funcionando, mas não demonstra disponibilidade dentro de cada partição.
+
+**Parecer: sem aprovação de estabilidade no Windows.** O teste controlado comprova a correção do bloqueio cruzado; ela não resolve toda a instabilidade. Para isolar o próximo gargalo, correlacionar por rota e termo a conclusão do socket, a entrada/saída de `RaftGroup.reply`, a liberação de `inFlight` e a última mensagem aceita pelo seguidor. Não antecipar a liberação do guard sem preservar ordenação. Não aumentar prazos nem acrescentar retries automáticos. O PR e a Fase 4 continuam bloqueados. Esta atualização do relatório não altera código; os resultados acima referem-se ao commit de código identificado, não a uma nova execução.

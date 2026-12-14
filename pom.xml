@@ -6,7 +6,7 @@
   <artifactId>astrastream</artifactId>
   <version>0.1.0-SNAPSHOT</version>
   <packaging>pom</packaging>
-  <modules><module>storage-engine</module></modules>
+  <modules><module>storage-engine</module><module>broker</module></modules>
   <properties>
     <maven.compiler.release>21</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

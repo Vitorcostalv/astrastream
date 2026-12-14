@@ -58,7 +58,7 @@ Eight concurrent clients, two partitions, three loopback JVMs. One leader is for
 
 ## Open Windows CI finding
 
-The extended workload budget alone did not resolve the Windows failure: the first wave received `NOT_LEADER (leader=unknown)` before the intentional leader kill. This is a liveness/availability observation under load, not evidence that a confirmed event was lost. The test records the first failing wave, last acknowledged offsets, node status by partition and peer transport errors. Rejections still fail the test; no automatic retries or production timing changes hide the failure.
+The extended workload budget alone did not resolve the Windows failure: the first wave received `NOT_LEADER (leader=unknown)` before the intentional leader kill. This is a liveness/availability observation under load, not evidence that a confirmed event was lost. The test records the first failing wave, last acknowledged offsets, node status by partition and peer transport errors. One instrumented run rejected a publish after 348 acknowledgments, with peer read timeouts observed. Parallel test cleanup interrupted that run’s role/term snapshot, so connection refusals captured during cleanup are inconclusive. The diagnostics now wait for the snapshot before stopping the children. Rejections still fail the test; no automatic retries or production timing changes hide the failure.
 
 ## Limits and Phase 4 gate
 

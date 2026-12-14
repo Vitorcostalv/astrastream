@@ -31,7 +31,8 @@ public final class ProcessProbe {
                         int count = transportErrors.computeIfAbsent(label,
                                 ignored -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
                         if (count == 1 || count % 250 == 0)
-                            System.out.printf("peer failure %d -> %d group=%d count=%d %s%n", from, to, group, count, label);
+                            System.out.printf("%s peer failure %d -> %d group=%d count=%d %s%n",
+                                    java.time.Instant.now(), from, to, group, count, label);
                         throw ex;
                     }
                 }, offset -> {

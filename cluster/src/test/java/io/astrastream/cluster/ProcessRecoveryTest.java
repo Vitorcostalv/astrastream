@@ -303,6 +303,7 @@ class ProcessRecoveryTest {
                               AtomicInteger timeouts, Map<Integer, Integer> allPorts,
                               Map<Integer, Child> nodes) throws Exception {
         var snapshotTaken = new java.util.concurrent.atomic.AtomicBoolean();
+        var snapshotFinished = new java.util.concurrent.CountDownLatch(1);
         var ready = new java.util.concurrent.CountDownLatch(8);
         var tasks = new java.util.ArrayList<java.util.concurrent.Future<Void>>();
         for (int worker = 0; worker < 8; worker++) {
@@ -321,13 +322,17 @@ class ProcessRecoveryTest {
                     }
                 } catch (java.net.SocketTimeoutException ex) {
                     timeouts.incrementAndGet();
-                    if (snapshotTaken.compareAndSet(false, true))
-                        logLoadFailure(first, lane, expected, allPorts, nodes, ex);
+                    if (snapshotTaken.compareAndSet(false, true)) {
+                        try { logLoadFailure(first, lane, expected, allPorts, nodes, ex); }
+                        finally { snapshotFinished.countDown(); }
+                    }
                     throw ex;
                 } catch (IOException ex) {
                     errors.incrementAndGet();
-                    if (snapshotTaken.compareAndSet(false, true))
-                        logLoadFailure(first, lane, expected, allPorts, nodes, ex);
+                    if (snapshotTaken.compareAndSet(false, true)) {
+                        try { logLoadFailure(first, lane, expected, allPorts, nodes, ex); }
+                        finally { snapshotFinished.countDown(); }
+                    }
                     throw ex;
                 }
                 return null;
@@ -338,11 +343,20 @@ class ProcessRecoveryTest {
         try {
             for (var task : tasks) task.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
         } catch (java.util.concurrent.TimeoutException ex) {
-            if (snapshotTaken.compareAndSet(false, true))
-                logLoadFailure(first, -1, expected, allPorts, nodes, ex);
+            if (snapshotTaken.compareAndSet(false, true)) {
+                try { logLoadFailure(first, -1, expected, allPorts, nodes, ex); }
+                finally { snapshotFinished.countDown(); }
+            }
             throw ex;
         } finally {
-            for (var task : tasks) if (!task.isDone()) task.cancel(true);
+            // Another lane can fail first in submission order. Let the diagnostic lane finish
+            // before the caller's cleanup forcibly kills the very nodes it needs to query.
+            try {
+                if (snapshotTaken.get() && !snapshotFinished.await(30, TimeUnit.SECONDS))
+                    System.err.println("Timed out collecting live cluster state before cleanup");
+            } finally {
+                for (var task : tasks) if (!task.isDone()) task.cancel(true);
+            }
         }
     }
 

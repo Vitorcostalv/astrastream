@@ -159,6 +159,73 @@ class ProcessRecoveryTest {
         }
     }
 
+    @Test void minorityAndFollowerIsolationAcrossThreeProcesses() throws Exception {
+        var addresses = ClusterIntegrationTest.addresses();
+        String peers = String.join(",", addresses.entrySet().stream()
+                .map(e -> e.getKey() + "=127.0.0.1:" + e.getValue().getPort()).toList());
+        Map<Integer, Child> nodes = new HashMap<>();
+        Map<Integer, Integer> ports = new HashMap<>();
+        try {
+            for (int i = 1; i <= 3; i++) {
+                nodes.put(i, start(i, peers, -1, "", 1));
+                ports.put(i, awaitPort(nodes.get(i)));
+            }
+            int primary = leader(ports);
+            int follower = primary % 3 + 1;
+            int primaryPort = ports.get(primary);
+            writeByte(primaryPort, 0, 1);
+            for (int port : ports.values()) awaitLocalWatermark(port, 1);
+            Path cutFollower = dir.resolve("test-isolate-" + follower);
+            java.nio.file.Files.createFile(cutFollower);
+            writeByte(primaryPort, 1, 2);
+            var local = new ClusterClient("127.0.0.1", ports.get(follower));
+            assertEquals(1, local.fetchLocal("events", 0, 0, 10, 512).highWatermark());
+            java.nio.file.Files.delete(cutFollower);
+            awaitLocalWatermark(ports.get(follower), 2);
+            int isolated = leader(ports);
+            int isolatedPort = ports.get(isolated);
+            Path cutLeader = dir.resolve("test-isolate-" + isolated);
+            java.nio.file.Files.createFile(cutLeader);
+            var majority = new HashMap<>(ports);
+            majority.remove(isolated);
+            int successor = leader(majority);
+            assertNotEquals(isolated, successor);
+            writeByte(ports.get(successor), 2, 3);
+            try (var blocked = new BrokerClient("127.0.0.1", isolatedPort)) {
+                var err = assertThrows(io.astrastream.broker.protocol.BrokerException.class,
+                        () -> blocked.produce("events", 0, null, new byte[]{99}));
+                assertEquals(io.astrastream.broker.protocol.Status.QUORUM_UNAVAILABLE, err.status());
+            }
+            assertEquals(2, new ClusterClient("127.0.0.1", isolatedPort)
+                    .fetchLocal("events", 0, 0, 10, 512).highWatermark());
+            java.nio.file.Files.delete(cutLeader);
+            for (int port : ports.values()) {
+                awaitLocalWatermark(port, 3);
+                var batch = new ClusterClient("127.0.0.1", port).fetchLocal("events", 0, 0, 10, 512);
+                for (int i = 0; i < 3; i++) {
+                    assertEquals(i, batch.records().get(i).offset());
+                    assertArrayEquals(new byte[]{(byte) (i + 1)}, batch.records().get(i).value());
+                }
+            }
+        } finally {
+            for (Child node : nodes.values()) stop(node);
+        }
+    }
+
+    private static void writeByte(int port, long expected, int value) throws IOException {
+        try (var client = new BrokerClient("127.0.0.1", port)) {
+            assertEquals(expected, client.produce("events", 0, null, new byte[]{(byte) value}).offset());
+        }
+    }
+
+    private static void awaitLocalWatermark(int port, long count) throws Exception {
+        var local = new ClusterClient("127.0.0.1", port);
+        ClusterIntegrationTest.until(() -> {
+            try { return local.fetchLocal("events", 0, 0, 1, 128).highWatermark() == count; }
+            catch (IOException ex) { return false; }
+        });
+    }
+
     @Test void tenThousandEventsAcrossTwoPartitionsAndLeaderRestart() throws Exception {
         var addresses = ClusterIntegrationTest.addresses();
         String peers = String.join(",", addresses.entrySet().stream()

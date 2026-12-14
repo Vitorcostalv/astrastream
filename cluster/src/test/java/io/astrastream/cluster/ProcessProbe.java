@@ -9,8 +9,14 @@ public final class ProcessProbe {
         String stageToPause = args.length == 2 ? args[1] : "";
         // The crash matrix uses one partition and arms only the selected child, after election.
         var arm = java.nio.file.Path.of(System.getenv("ASTRA_DATA")).resolve("test-crash-arm");
+        var faultRoot = arm.getParent().getParent();
         try (var node = new ClusterNode(ClusterMain.fromEnvironment(System.getenv()),
-                (from, to, group, request, transport) -> transport.send(), offset -> {
+                (from, to, group, request, transport) -> {
+                    if (java.nio.file.Files.exists(faultRoot.resolve("test-isolate-" + from))
+                            || java.nio.file.Files.exists(faultRoot.resolve("test-isolate-" + to)))
+                        throw new java.io.IOException("Test RPC partition");
+                    return transport.send();
+                }, offset -> {
                     if (offset == hit) {
                         System.out.println("QUORUM_AND_APPLICATION " + offset);
                         try { new CountDownLatch(1).await(); }

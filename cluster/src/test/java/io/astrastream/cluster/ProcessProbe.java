@@ -15,7 +15,8 @@ public final class ProcessProbe {
         var arm = java.nio.file.Path.of(System.getenv("ASTRA_DATA")).resolve("test-crash-arm");
         var faultRoot = arm.getParent().getParent();
         var config = ClusterMain.fromEnvironment(System.getenv());
-        boolean load = args.length >= 3 && args[2].equals("load");
+        boolean control = stageToPause.equals("TRACE_CONTROL");
+        boolean load = !control && args.length >= 3 && args[2].equals("load");
         if (load) {
             // Avoid making this storage/load check a subsecond scheduling test on shared CI runners.
             config = new ClusterConfig(config.node(), config.publicHost(), config.publicPort(), config.peerBind(),
@@ -25,6 +26,7 @@ public final class ProcessProbe {
         boolean gate = stageToPause.equals("PARTITION_GATE");
         var transportErrors = new java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>();
         try (var diagnostic = load ? new ProcessDiagnostics(config.directory()) : null;
+                var trace = (load || control) ? new HeartbeatTrace(config.directory(), control) : null;
                 var node = new ClusterNode(config,
                 (from, to, group, request, transport) -> {
                     if (gate && (java.nio.file.Files.exists(faultRoot.resolve("test-isolate-" + from))
@@ -60,7 +62,8 @@ public final class ProcessProbe {
                     } catch (InterruptedException ex) {
                         Thread.currentThread().interrupt();
                     }
-                })) {
+                }, trace == null ? ClusterTrace.NONE : trace)) {
+            if (trace != null) trace.attach(node);
             System.out.printf("PROCESS pid=%d java=%s os=%s osVersion=%s cpus=%d peer=%d%n",
                     ProcessHandle.current().pid(), System.getProperty("java.runtime.version"),
                     System.getProperty("os.name"), System.getProperty("os.version"),

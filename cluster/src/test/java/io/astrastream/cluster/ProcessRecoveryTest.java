@@ -228,6 +228,136 @@ class ProcessRecoveryTest {
         });
     }
 
+    @ParameterizedTest(name = "same partition reply waits during {0}")
+    @ValueSource(strings = {"MONITOR", "LOCAL_DURABLE", "COMMIT_DURABLE", "PROJECTION_DURABLE", "REPLY"})
+    void authenticatedReplyStaysInFlightWhileSamePartitionMonitorIsHeld(String checkpoint) throws Exception {
+        var addresses = ClusterIntegrationTest.addresses();
+        String peers = String.join(",", addresses.entrySet().stream()
+                .map(e -> e.getKey() + "=127.0.0.1:" + e.getValue().getPort()).toList());
+        Map<Integer, Child> nodes = new HashMap<>();
+        Map<Integer, Integer> ports = new HashMap<>();
+        Path gate = null;
+        try (var clients = Executors.newFixedThreadPool(8)) {
+            try {
+                for (int i = 1; i <= 3; i++) {
+                    nodes.put(i, start(i, peers, -1, "TRACE_CONTROL", 2));
+                    ports.put(i, awaitPort(nodes.get(i)));
+                }
+                int first = leader(ports, 0), second = leader(ports, 1);
+                gate = nodes.get(first).data();
+                long seed = produce(ports.get(first), 0, 45);
+                assertEquals(0, seed);
+                signal(gate, "pause.response");
+                var arrived = record(awaitSignal(gate, "response.paused"));
+                assertEquals("HEARTBEAT", arrived[9]);
+                assertEquals("TCP_RESPONSE_RECEIVED", arrived[12]);
+                signal(gate, "hold." + checkpoint);
+                java.util.concurrent.Future<Long> append = null;
+                if (!checkpoint.equals("MONITOR") && !checkpoint.equals("REPLY")) {
+                    int port = ports.get(first);
+                    append = clients.submit(() -> produce(port, 0, 46));
+                }
+                awaitSignal(gate, "monitor.held");
+                signal(gate, "release.response");
+                String owners = awaitSignal(gate, "monitor.owner");
+                assertTrue(owners.contains("owner="));
+                assertTrue(owners.contains("RaftGroup"));
+                assertTrue(owners.contains("waiter-stack="));
+                assertTrue(owners.contains("inFlight=true"));
+                int other = ports.get(second);
+                var independent = clients.submit(() -> produce(other, 1, 70));
+                assertEquals(0L, independent.get(5, TimeUnit.SECONDS));
+                signal(gate, "release.monitor");
+                if (append != null) assertEquals(1L, append.get(6, TimeUnit.SECONDS));
+                int successor = leader(ports, 0);
+                int offset = append == null ? 1 : 2;
+                assertEquals(offset, produce(ports.get(successor), 0, 49));
+                for (int port : ports.values()) {
+                    var local = new ClusterClient("127.0.0.1", port);
+                    for (int p = 0; p < 2; p++) {
+                        final int part = p, size = part == 0 ? offset + 1 : 1;
+                        ClusterIntegrationTest.until(() -> {
+                            try { return local.fetchLocal("events", part, 0, 10, 512).highWatermark() == size; }
+                            catch (IOException ex) { return false; }
+                        });
+                        var got = local.fetchLocal("events", part, 0, 10, 512).records();
+                        for (int j = 0; j < size; j++) {
+                            assertEquals(j, got.get(j).offset());
+                            int value = part == 1 ? 70 : j == 0 ? 45 : j == offset ? 49 : 46;
+                            assertArrayEquals(new byte[]{(byte) value}, got.get(j).value());
+                        }
+                    }
+                }
+                var trace = traceSnapshot(gate);
+                String seq = arrived[6];
+                String[] start = point(trace, seq, "REPLY_LOCK_WAIT_STARTED");
+                String[] acquired = point(trace, seq, "REPLY_LOCK_ACQUIRED");
+                String[] completed = point(trace, seq, "REPLY_COMPLETED");
+                String[] freed = point(trace, seq, "INFLIGHT_RELEASED");
+                long startNs = stamp(start), endNs = stamp(acquired);
+                assertTrue(stamp(arrived) < startNs && startNs < endNs &&
+                        endNs <= stamp(completed) && stamp(completed) <= stamp(freed));
+                var sends = trace.stream().filter(e -> e[3].equals("0") && e[5].equals(arrived[5])
+                        && e[12].equals("TCP_REQUEST_SENT")).toList();
+                assertTrue(sends.stream().noneMatch(e -> stamp(e) > stamp(arrived) && stamp(e) < stamp(freed)));
+                var sent = point(trace, seq, "TCP_REQUEST_SENT");
+                var next = sends.stream().filter(e -> stamp(e) >= stamp(freed)).findFirst().orElseThrow();
+                var recipient = traceSnapshot(nodes.get(Integer.parseInt(arrived[5])).data());
+                var accepted = recipient.stream().filter(e -> e[3].equals("0") && e[5].equals(sent[2])
+                        && e[12].equals("RECEIVE_ACCEPTED") && e[14].equals(sent[14])
+                        && e[7].equals(sent[7]) && e[10].equals(sent[10]) && e[11].equals(sent[11]))
+                        .findFirst().orElseThrow();
+                System.out.printf(java.util.Locale.ROOT,
+                        "causal-trace checkpoint=%s route=%s/%s->%s seq=%s term=%s source=%s waitMs=%.3f sendGapMs=%.3f%n",
+                        checkpoint, sent[2], sent[3], sent[5], seq, sent[7], sent[14],
+                        (endNs - startNs) / 1e6, (stamp(next) - stamp(sent)) / 1e6);
+                for (var row : java.util.List.of(sent, accepted, arrived, start, acquired, completed, freed, next))
+                    System.out.println("trace " + String.join("\t", row));
+                System.out.println(owners);
+            } finally {
+                // Always release before executor close and before terminating children.
+                if (gate != null) {
+                    signal(gate, "release.response");
+                    signal(gate, "release.monitor");
+                }
+                for (Child child : nodes.values()) stop(child);
+            }
+        }
+    }
+
+    private static long produce(int port, int part, int value) throws IOException {
+        try (var client = new BrokerClient("127.0.0.1", port)) {
+            return client.produce("events", part, null, new byte[]{(byte) value}).offset();
+        }
+    }
+
+    private static void signal(Path dir, String label) throws IOException {
+        java.nio.file.Files.writeString(dir.resolve(label), "1");
+    }
+
+    private static String awaitSignal(Path dir, String label) throws Exception {
+        Path path = dir.resolve(label);
+        ClusterIntegrationTest.until(() -> {
+            try { return java.nio.file.Files.isRegularFile(path) && java.nio.file.Files.size(path) > 0; }
+            catch (IOException ex) { return false; }
+        });
+        return java.nio.file.Files.readString(path);
+    }
+
+    private static String[] record(String line) { return line.split("\t", -1); }
+    private static long stamp(String[] row) { return Long.parseLong(row[1]); }
+    private static String[] point(java.util.List<String[]> trace, String seq, String stage) {
+        return trace.stream().filter(e -> e[6].equals(seq) && e[12].equals(stage)).findFirst().orElseThrow();
+    }
+
+    private static java.util.List<String[]> traceSnapshot(Path dir) throws Exception {
+        java.nio.file.Files.deleteIfExists(dir.resolve("trace.done"));
+        signal(dir, "trace.request");
+        awaitSignal(dir, "trace.done");
+        return java.nio.file.Files.readAllLines(dir.resolve("heartbeat.tsv")).stream()
+                .map(ProcessRecoveryTest::record).toList();
+    }
+
     static java.util.stream.IntStream completeRuns() {
         return java.util.stream.IntStream.rangeClosed(1, System.getProperty("os.name").startsWith("Windows") ? 5 : 1);
     }
@@ -414,6 +544,11 @@ class ProcessRecoveryTest {
                                        Map<Integer, Integer> ports, Map<Integer, Child> nodes, Exception ex) {
         System.err.printf("load failure waveStart=%d lane=%d acks=%d error=%s%n", wave, lane, expected.size(), ex);
         reportProcesses(nodes, ports, "first load failure");
+        for (var child : nodes.values()) {
+            if (!child.process().isAlive()) continue;
+            try { signal(child.data(), "trace.request"); }
+            catch (IOException e) { System.err.println("trace request unavailable: " + e); }
+        }
         for (int partition = 0; partition < 2; partition++) {
             final int p = partition;
             long maxAck = expected.keySet().stream().filter(k -> (k >>> 32) == p)
@@ -431,9 +566,48 @@ class ProcessRecoveryTest {
         }
         collectDiagnostics(nodes, ports, "failure-time sample");
         for (var node : nodes.entrySet()) {
+            try {
+                var data = node.getValue().data();
+                if (java.nio.file.Files.exists(data.resolve("trace.done"))) {
+                    var root = Path.of("target/surefire-reports");
+                    java.nio.file.Files.createDirectories(root);
+                    var destination = root.resolve("heartbeat-" + data.getParent().getFileName() + "-" + node.getValue().process().pid() + ".tsv");
+                    java.nio.file.Files.copy(data.resolve("heartbeat.tsv"), destination,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    System.err.println("correlated heartbeat trace: " + destination);
+                    summarizeTrace(java.nio.file.Files.readAllLines(destination).stream()
+                            .map(ProcessRecoveryTest::record).toList());
+                }
+            } catch (IOException e) { System.err.println("trace capture unavailable: " + e); }
             var tail = node.getValue().transcript().toString().lines().filter(line -> !line.startsWith("READY ")).toList();
             System.err.printf("node=%d child output: %s%n", node.getKey(),
                     String.join(System.lineSeparator(), tail.subList(Math.max(0, tail.size() - 60), tail.size())));
+        }
+    }
+
+    private static void summarizeTrace(java.util.List<String[]> rows) {
+        var starts = rows.stream().filter(r -> r[12].equals("REPLY_LOCK_ACQUIRED"))
+                .sorted(java.util.Comparator.comparingLong((String[] r) -> Long.parseLong(r[13])).reversed())
+                .limit(3).toList();
+        long ticks = rows.stream().filter(r -> r[12].equals("TICK_STARTED")).count();
+        long late = rows.stream().filter(r -> r[12].equals("TICK_STARTED") && Long.parseLong(r[13]) >= 35_000_000).count();
+        long busy = rows.stream().filter(r -> r[12].equals("INFLIGHT_SKIPPED")).count();
+        System.err.printf("trace tail ticks=%d lateByAtLeastOnePeriod=%d skippedPeerSlots=%d%n", ticks, late, busy);
+        for (var longest : starts) {
+            String id = longest[6];
+            long old = rows.stream().filter(r -> r[6].equals(id) && r[12].equals("TCP_REQUEST_SENT"))
+                    .mapToLong(ProcessRecoveryTest::stamp).findFirst().orElse(0);
+            var sameRoute = rows.stream().filter(r -> r[3].equals(longest[3]) && r[5].equals(longest[5])).toList();
+            long released = sameRoute.stream().filter(r -> r[6].equals(id) && r[12].equals("INFLIGHT_RELEASED"))
+                    .mapToLong(ProcessRecoveryTest::stamp).findFirst().orElse(Long.MAX_VALUE);
+            System.err.printf("correlated reply node=%s group=%s partition=%s peer=%s sequence=%s waitNs=%s%n",
+                    longest[2], longest[3], longest[4], longest[5], id, longest[13]);
+            for (String[] r : sameRoute) {
+                if (r[6].equals(id) && !r[12].equals("INFLIGHT_SKIPPED")) System.err.println("trace " + String.join("\t", r));
+            }
+            if (old != 0) sameRoute.stream().filter(r -> r[12].equals("TCP_REQUEST_SENT") && stamp(r) >= released)
+                    .findFirst().ifPresent(r -> System.err.printf("next route request gapNs=%d %s%n",
+                            stamp(r) - old, String.join("\t", r)));
         }
     }
 

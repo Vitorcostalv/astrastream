@@ -109,7 +109,9 @@ final class ProcessDiagnostics implements AutoCloseable {
                     var frames = event.getStackTrace();
                     var location = frames == null ? List.of() : frames.getFrames().stream().limit(7)
                             .map(f -> f.getMethod().getType().getName() + "." + f.getMethod().getName()).toList();
-                    slowest.put(key, event.getStartTime() + " " + location);
+                    var owner = event.hasField("previousOwner") ? event.<jdk.jfr.consumer.RecordedThread>getValue("previousOwner") : null;
+                    slowest.put(key, event.getStartTime() + " previousOwner="
+                            + (owner == null ? "-" : owner.getJavaName()) + " " + location);
                 }
             }
         }

@@ -21,6 +21,9 @@ final class RaftGroup implements Closeable {
     record Metrics(Role role, long term, int leader, long commit, long applied, long lastIndex,
                    boolean recentQuorum, long elections, long grantedVotes, long replicated, long rpcErrors,
                    long acknowledgmentMicros, long replicationLag) { }
+    enum Checkpoint { LOCAL_DURABLE, QUORUM_BEFORE_COMMIT, COMMIT_DURABLE, PROJECTION_DURABLE }
+    @FunctionalInterface interface Observer { void reached(Checkpoint stage, long index); }
+    private final Observer observer;
     record Ticket(long term, long index) { }
     private static final System.Logger LOG = System.getLogger(RaftGroup.class.getName());
     private static final int MAX_PENDING = 256, MAX_BATCH = 16, RPC_DATA = 2 << 20;
@@ -41,6 +44,11 @@ final class RaftGroup implements Closeable {
     private IOException failure;
 
     RaftGroup(int node, ClusterConfig.Timing timing, Path dir) throws IOException {
+        this(node, timing, dir, (stage, index) -> { });
+    }
+
+    RaftGroup(int node, ClusterConfig.Timing timing, Path dir, Observer observer) throws IOException {
+        this.observer = observer;
         this.node = node;
         this.timing = timing;
         disk = new RaftDisk(dir);
@@ -199,11 +207,15 @@ final class RaftGroup implements Closeable {
         long possible = 0;
         for (int peer = 1; peer <= 3; peer++) if (peer != node) possible = Math.max(possible, match[peer]);
         // For three members leader + one durable follower is a majority.
-        if (possible > commit() && disk.term(possible) == term()) commit(possible);
+        if (possible > commit() && disk.term(possible) == term()) {
+            observer.reached(Checkpoint.QUORUM_BEFORE_COMMIT, possible);
+            commit(possible);
+        }
     }
 
     private void commit(long index) throws IOException {
         save(term(), disk.state().vote(), index);
+        observer.reached(Checkpoint.COMMIT_DURABLE, index);
         apply();
         notifyAll();
     }
@@ -212,6 +224,7 @@ final class RaftGroup implements Closeable {
         while (applied < commit()) {
             long index = applied + 1;
             long offset = projection.apply(disk.read(index).command());
+            observer.reached(Checkpoint.PROJECTION_DURABLE, index);
             Pending pending = waiting.get(index);
             if (pending != null) pending.offset = offset;
             applied = index;
@@ -225,6 +238,7 @@ final class RaftGroup implements Closeable {
         Ticket ticket;
         try { ticket = new Ticket(term(), disk.append(new RaftDisk.Entry(term(), command))); }
         catch (IOException ex) { fail(ex); throw ex; }
+        observer.reached(Checkpoint.LOCAL_DURABLE, ticket.index());
         Pending pending = new Pending();
         waiting.put(ticket.index(), pending);
         try {

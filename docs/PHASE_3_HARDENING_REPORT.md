@@ -56,6 +56,10 @@ Local Linux rerun with the wider election profile: 10,000 ACKs and logical reads
 
 Eight concurrent clients, two partitions, three loopback JVMs. One leader is forcibly killed between the two 5,000-event waves; the replacement serves a quorum read before the second wave, then the former leader rejoins with that backlog. Separate crash tests kill a leader during an in-flight publish. Reads check each expected offset against the exact acknowledged value on every replica. The load numbers are one run, not a WAN benchmark or SLO.
 
+## Open Windows CI finding
+
+The extended workload budget alone did not resolve the Windows failure: the first wave received `NOT_LEADER (leader=unknown)` before the intentional leader kill. This is a liveness/availability observation under load, not evidence that a confirmed event was lost. The test records the first failing wave, last acknowledged offsets, node status by partition and peer transport errors. Rejections still fail the test; no automatic retries or production timing changes hide the failure.
+
 ## Limits and Phase 4 gate
 
 No real power loss, adversarial member, physical packet-loss emulator, dynamic membership or TLS was tested here. File force and atomic move assumptions are filesystem-dependent; directory metadata durability is not independently proven. Durability means no loss of acknowledged events in the tested failure model, not exactly-once client retries: an unanswered write may have succeeded. Offset ordering applies within each partition.

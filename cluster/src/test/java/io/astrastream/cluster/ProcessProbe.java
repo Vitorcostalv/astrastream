@@ -18,12 +18,22 @@ public final class ProcessProbe {
                     new ClusterConfig.Timing(35, 1500, 3000, 1000, 8000));
         }
         boolean gate = stageToPause.equals("PARTITION_GATE");
+        var transportErrors = new java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>();
         try (var node = new ClusterNode(config,
                 (from, to, group, request, transport) -> {
                     if (gate && (java.nio.file.Files.exists(faultRoot.resolve("test-isolate-" + from))
                             || java.nio.file.Files.exists(faultRoot.resolve("test-isolate-" + to))))
                         throw new java.io.IOException("Test RPC partition");
-                    return transport.send();
+                    try {
+                        return transport.send();
+                    } catch (java.io.IOException ex) {
+                        String label = ex.getClass().getSimpleName() + ": " + ex.getMessage();
+                        int count = transportErrors.computeIfAbsent(label,
+                                ignored -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+                        if (count == 1 || count % 250 == 0)
+                            System.out.printf("peer failure %d -> %d group=%d count=%d %s%n", from, to, group, count, label);
+                        throw ex;
+                    }
                 }, offset -> {
                     if (offset == hit) {
                         System.out.println("QUORUM_AND_APPLICATION " + offset);

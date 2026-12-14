@@ -245,7 +245,7 @@ class ProcessRecoveryTest {
                 }
                 int first = leader(ports, 0);
                 int second = leader(ports, 1);
-                round(workers, new int[]{ports.get(first), ports.get(second)}, 0, expected, samples, errors, timeouts);
+                round(workers, new int[]{ports.get(first), ports.get(second)}, 0, expected, samples, errors, timeouts, ports, nodes);
                 verifyPartition(new ClusterClient("127.0.0.1", ports.get(first)), ports.get(first), 0, 2500, expected, true);
                 long failedAt = System.nanoTime();
                 stop(nodes.remove(first));
@@ -257,7 +257,7 @@ class ProcessRecoveryTest {
                 }
                 long recovered = System.nanoTime() - failedAt;
                 int other = leader(ports, 1);
-                round(workers, new int[]{ports.get(successor), ports.get(other)}, 5000, expected, samples, errors, timeouts);
+                round(workers, new int[]{ports.get(successor), ports.get(other)}, 5000, expected, samples, errors, timeouts, ports, nodes);
                 verifyPartition(null, ports.get(successor), 0, 5000, expected, true);
                 verifyPartition(null, ports.get(other), 1, 5000, expected, true);
 
@@ -300,7 +300,9 @@ class ProcessRecoveryTest {
 
     private static void round(java.util.concurrent.ExecutorService workers, int[] ports, int first,
                               Map<Long, Integer> expected, long[] samples, AtomicInteger errors,
-                              AtomicInteger timeouts) throws Exception {
+                              AtomicInteger timeouts, Map<Integer, Integer> allPorts,
+                              Map<Integer, Child> nodes) throws Exception {
+        var snapshotTaken = new java.util.concurrent.atomic.AtomicBoolean();
         var ready = new java.util.concurrent.CountDownLatch(8);
         var tasks = new java.util.ArrayList<java.util.concurrent.Future<Void>>();
         for (int worker = 0; worker < 8; worker++) {
@@ -319,9 +321,13 @@ class ProcessRecoveryTest {
                     }
                 } catch (java.net.SocketTimeoutException ex) {
                     timeouts.incrementAndGet();
+                    if (snapshotTaken.compareAndSet(false, true))
+                        logLoadFailure(first, lane, expected, allPorts, nodes, ex);
                     throw ex;
                 } catch (IOException ex) {
                     errors.incrementAndGet();
+                    if (snapshotTaken.compareAndSet(false, true))
+                        logLoadFailure(first, lane, expected, allPorts, nodes, ex);
                     throw ex;
                 }
                 return null;
@@ -331,8 +337,36 @@ class ProcessRecoveryTest {
         long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(8);
         try {
             for (var task : tasks) task.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        } catch (java.util.concurrent.TimeoutException ex) {
+            if (snapshotTaken.compareAndSet(false, true))
+                logLoadFailure(first, -1, expected, allPorts, nodes, ex);
+            throw ex;
         } finally {
             for (var task : tasks) if (!task.isDone()) task.cancel(true);
+        }
+    }
+
+    private static void logLoadFailure(int wave, int lane, Map<Long, Integer> expected,
+                                       Map<Integer, Integer> ports, Map<Integer, Child> nodes, Exception ex) {
+        System.err.printf("load failure waveStart=%d lane=%d acks=%d error=%s%n", wave, lane, expected.size(), ex);
+        for (int partition = 0; partition < 2; partition++) {
+            final int p = partition;
+            long maxAck = expected.keySet().stream().filter(k -> (k >>> 32) == p)
+                    .mapToLong(k -> k & 0xffffffffL).max().orElse(-1);
+            System.err.printf("partition=%d lastAck=%d%n", p, maxAck);
+            for (var e : ports.entrySet()) {
+                try {
+                    var status = new ClusterClient("127.0.0.1", e.getValue()).status("events", p);
+                    System.err.printf("node=%d partition=%d %s%n", e.getKey(), p, status);
+                } catch (IOException io) {
+                    System.err.printf("node=%d partition=%d status unavailable: %s%n", e.getKey(), p, io);
+                }
+            }
+        }
+        for (var node : nodes.entrySet()) {
+            var tail = node.getValue().transcript().toString().lines().filter(line -> !line.startsWith("READY ")).toList();
+            System.err.printf("node=%d child output: %s%n", node.getKey(),
+                    String.join(System.lineSeparator(), tail.subList(Math.max(0, tail.size() - 40), tail.size())));
         }
     }
 

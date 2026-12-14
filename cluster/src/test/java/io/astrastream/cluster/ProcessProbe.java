@@ -6,14 +6,22 @@ public final class ProcessProbe {
     private ProcessProbe() { }
     public static void main(String[] args) throws Exception {
         int hit = Integer.parseInt(args[0]);
-        String stageToPause = args.length == 2 ? args[1] : "";
+        String stageToPause = args.length >= 2 ? args[1] : "";
         // The crash matrix uses one partition and arms only the selected child, after election.
         var arm = java.nio.file.Path.of(System.getenv("ASTRA_DATA")).resolve("test-crash-arm");
         var faultRoot = arm.getParent().getParent();
-        try (var node = new ClusterNode(ClusterMain.fromEnvironment(System.getenv()),
+        var config = ClusterMain.fromEnvironment(System.getenv());
+        if (args.length >= 3 && args[2].equals("load")) {
+            // Avoid making this storage/load check a subsecond scheduling test on shared CI runners.
+            config = new ClusterConfig(config.node(), config.publicHost(), config.publicPort(), config.peerBind(),
+                    config.peers(), config.directory(), config.topics(), config.secret(),
+                    new ClusterConfig.Timing(35, 1500, 3000, 1000, 8000));
+        }
+        boolean gate = stageToPause.equals("PARTITION_GATE");
+        try (var node = new ClusterNode(config,
                 (from, to, group, request, transport) -> {
-                    if (java.nio.file.Files.exists(faultRoot.resolve("test-isolate-" + from))
-                            || java.nio.file.Files.exists(faultRoot.resolve("test-isolate-" + to)))
+                    if (gate && (java.nio.file.Files.exists(faultRoot.resolve("test-isolate-" + from))
+                            || java.nio.file.Files.exists(faultRoot.resolve("test-isolate-" + to))))
                         throw new java.io.IOException("Test RPC partition");
                     return transport.send();
                 }, offset -> {

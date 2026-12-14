@@ -50,6 +50,8 @@ Reproduce using `mvn -B -ntp clean verify`. The test prints one `load` line in t
 | From forced termination through first successful quorum read | 694.610 ms |
 | Total test time including startup and final verification | 54,923.542 ms |
 
+The original Windows push run hit `NOT_LEADER (leader=unknown)` during the first load wave. The test-only load launcher now uses a 1.5–3 s election range, a 1 s peer deadline, and an 8 s client wait on all OSes; other test cases and production defaults are unchanged. The table above remains the original local default-profile run. The hosted job logs record measurements for the wider timing profile. No automatic retry hides unacknowledged writes.
+
 Eight concurrent clients, two partitions, three loopback JVMs. One leader is forcibly killed between the two 5,000-event waves; the replacement serves a quorum read before the second wave, then the former leader rejoins with that backlog. Separate crash tests kill a leader during an in-flight publish. Reads check each expected offset against the exact acknowledged value on every replica. The load numbers are one run, not a WAN benchmark or SLO.
 
 ## Limits and Phase 4 gate

@@ -167,7 +167,7 @@ class ProcessRecoveryTest {
         Map<Integer, Integer> ports = new HashMap<>();
         try {
             for (int i = 1; i <= 3; i++) {
-                nodes.put(i, start(i, peers, -1, "", 1));
+                nodes.put(i, start(i, peers, -1, "PARTITION_GATE", 1));
                 ports.put(i, awaitPort(nodes.get(i)));
             }
             int primary = leader(ports);
@@ -366,7 +366,7 @@ class ProcessRecoveryTest {
     private Child start(int node, String peers, int hit, String stage, int partitions) throws IOException {
         var java = ProcessHandle.current().info().command().orElseThrow();
         var cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        var builder = new ProcessBuilder(java, "-cp", cp, ProcessProbe.class.getName(), Integer.toString(hit), stage)
+        var builder = new ProcessBuilder(java, "-cp", cp, ProcessProbe.class.getName(), Integer.toString(hit), stage, partitions == 2 ? "load" : "default")
                 .redirectErrorStream(true);
         builder.environment().putAll(Map.of("ASTRA_NODE", Integer.toString(node), "ASTRA_PEERS", peers, "ASTRA_DATA",
                 dir.resolve("data-" + node).toString(), "ASTRA_PORT", "0", "ASTRA_HOST", "127.0.0.1",

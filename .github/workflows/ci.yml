@@ -24,6 +24,9 @@ jobs:
       # Hosted runners already provide Maven. Avoid an extra distribution download.
       - name: Compile, test and generate coverage
         run: mvn --batch-mode --no-transfer-progress clean verify
+      - name: Run the three-container Compose smoke
+        if: runner.os == 'Linux'
+        run: bash deploy/smoke-compose.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -33,3 +36,5 @@ jobs:
             storage-engine/target/site/jacoco/
             broker/target/surefire-reports/
             broker/target/site/jacoco/
+            cluster/target/surefire-reports/
+            cluster/target/site/jacoco/

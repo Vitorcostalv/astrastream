@@ -1,0 +1,51 @@
+x-node: &node
+  image: astrastream-cluster:local
+  build:
+    context: .
+    dockerfile: deploy/cluster.Dockerfile
+  init: true
+  security_opt:
+    - no-new-privileges:true
+  networks: [raft]
+  stop_grace_period: 20s
+
+x-raft-env: &raft-env
+  ASTRA_PORT: "9092"
+  ASTRA_HOST: "0.0.0.0"
+  ASTRA_PEER_BIND: "0.0.0.0"
+  ASTRA_DATA: "/var/lib/astrastream"
+  ASTRA_PEERS: "1=node-1:9191,2=node-2:9191,3=node-3:9191"
+  ASTRA_TOPICS: "events:2"
+  ASTRA_CLUSTER_KEY: "${ASTRA_CLUSTER_KEY:?Set a shared 32-byte key in hex}"
+
+services:
+  node-1:
+    <<: *node
+    environment:
+      <<: *raft-env
+      ASTRA_NODE: "1"
+    ports: ["127.0.0.1:19092:9092"]
+    volumes: [node-1:/var/lib/astrastream]
+  node-2:
+    <<: *node
+    environment:
+      <<: *raft-env
+      ASTRA_NODE: "2"
+    ports: ["127.0.0.1:19093:9092"]
+    volumes: [node-2:/var/lib/astrastream]
+  node-3:
+    <<: *node
+    environment:
+      <<: *raft-env
+      ASTRA_NODE: "3"
+    ports: ["127.0.0.1:19094:9092"]
+    volumes: [node-3:/var/lib/astrastream]
+
+networks:
+  raft:
+    driver: bridge
+
+volumes:
+  node-1:
+  node-2:
+  node-3:

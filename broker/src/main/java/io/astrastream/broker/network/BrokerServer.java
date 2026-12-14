@@ -42,7 +42,7 @@ public final class BrokerServer implements Closeable {
     private final DefaultChannelGroup children = new DefaultChannelGroup(io.next(), true);
     private final ThreadPoolExecutor workers;
     private final Semaphore connections;
-    private final BrokerCore core;
+    private final Closeable backend;
     private final UnaryOperator<Wire.Frame> dispatch;
     private final Channel listener;
     private volatile State state = State.STARTING;
@@ -51,8 +51,18 @@ public final class BrokerServer implements Closeable {
         return new BrokerServer(config, UnaryOperator.identity());
     }
 
+    /** Reuse the public TCP transport with an explicitly owned external request service. */
+    public static BrokerServer startService(BrokerConfig config, UnaryOperator<Wire.Frame> service) throws IOException {
+        return new BrokerServer(config, UnaryOperator.identity(), Objects.requireNonNull(service, "service"));
+    }
+
     // Response observer for deterministic lifecycle tests; never changes production behavior.
     BrokerServer(BrokerConfig config, UnaryOperator<Wire.Frame> observe) throws IOException {
+        this(config, observe, null);
+    }
+
+    private BrokerServer(BrokerConfig config, UnaryOperator<Wire.Frame> observe,
+                         UnaryOperator<Wire.Frame> external) throws IOException {
         this.config = Objects.requireNonNull(config, "config");
         connections = new Semaphore(config.maxConnections());
         workers = new ThreadPoolExecutor(config.workers(), config.workers(), 0, TimeUnit.MILLISECONDS,
@@ -60,10 +70,14 @@ public final class BrokerServer implements Closeable {
                 Thread.ofPlatform().name("astrastream-storage-", 0).factory());
         BrokerCore opened = null;
         try {
-            opened = BrokerCore.open(config);
-            core = opened;
-            var service = new Requests(core, config);
-            dispatch = frame -> observe.apply(service.handle(frame));
+            if (external == null) {
+                opened = BrokerCore.open(config);
+                var service = new Requests(opened, config);
+                dispatch = frame -> observe.apply(service.handle(frame));
+            } else {
+                dispatch = external;
+            }
+            backend = opened;
             var bound = new ServerBootstrap().group(accept, io).channel(NioServerSocketChannel.class)
                     .option(ChannelOption.SO_BACKLOG, config.maxConnections())
                     .childOption(ChannelOption.TCP_NODELAY, true)
@@ -99,7 +113,7 @@ public final class BrokerServer implements Closeable {
         listener.close().syncUninterruptibly();
         try {
             stopThreads();
-            core.close();
+            if (backend != null) backend.close();
         } finally { state = State.STOPPED; }
     }
 

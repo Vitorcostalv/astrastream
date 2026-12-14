@@ -78,3 +78,7 @@ Em um tópico novo, o primeiro registro sem chave vai para a partição 0. Em ro
 - [Protocolo binário TCP](docs/NETWORK_PROTOCOL.md)
 - [Tópicos, partições e recuperação](docs/TOPICS_AND_PARTITIONS.md)
 - [Relatório técnico da Fase 2](docs/PHASE_2_REPORT.md)
+
+## Fase 3: cluster Raft
+
+Três nós independentes, com eleição e replicação por partição. O broker standalone da Fase 2 continua funcionando. Para o cluster, use o [guia de Compose e membership](docs/CLUSTER_MEMBERSHIP.md), veja as [garantias e limites](docs/CONSISTENCY_GUARANTEES.md) e consulte o [relatório técnico](docs/PHASE_3_REPORT.md).

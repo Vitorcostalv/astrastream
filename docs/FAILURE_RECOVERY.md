@@ -7,3 +7,7 @@ Para recuperar uma queda entre o force da projeção e o avanço de lastApplied,
 Um nó sem quorum não confirma operações. Quando volta, recebe o prefixo legítimo do líder, e conflitos são removidos apenas do log Raft não confirmado. Se o líder caiu depois do quorum, mas antes da resposta, o cliente observa resultado **desconhecido**, não um rollback. Aplique a regra de negócio adequada antes de repetir uma escrita; não há deduplicação por correlation ID.
 
 O relatório diferencia testes de processos, partição/demora/perda/repetição de RPC em sockets e smoke de containers. Os testes de desconexão têm seed e critérios observáveis; não são testes de corte de energia, falha de mídia, manipulação de pacote IP ou de armazenamento remoto.
+
+## Phase 3.1 verification
+
+The recovery matrix forcibly terminates child JVMs at named durability boundaries, including after the projected record is forced but before the in-memory applied index advances. These are process crashes, not power-loss certification. See the [hardening report](PHASE_3_HARDENING_REPORT.md).

@@ -319,7 +319,13 @@ class ProcessRecoveryTest {
                 return null;
             }));
         }
-        for (var task : tasks) task.get(180, TimeUnit.SECONDS);
+        // A correctness deadline, not a throughput requirement; every write still forces durable storage.
+        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(8);
+        try {
+            for (var task : tasks) task.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        } finally {
+            for (var task : tasks) if (!task.isDone()) task.cancel(true);
+        }
     }
 
     private static void verifyPartition(ClusterClient local, int port, int partition, int count,

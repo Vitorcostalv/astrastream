@@ -267,10 +267,7 @@ class ProcessRecoveryTest {
                     var local = new ClusterClient("127.0.0.1", port);
                     for (int partition = 0; partition < 2; partition++) {
                         final int p = partition;
-                        ClusterIntegrationTest.until(() -> {
-                            try { return local.fetchLocal("events", p, 0, 1, 64).highWatermark() == 5000; }
-                            catch (IOException ex) { return false; }
-                        });
+                        awaitLoadReplica(local, p);
                         verifyPartition(local, port, p, 5000, expected, false);
                     }
                 }
@@ -288,6 +285,17 @@ class ProcessRecoveryTest {
                 for (Child node : nodes.values()) stop(node);
             }
         }
+    }
+
+    private static void awaitLoadReplica(ClusterClient local, int partition) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(4);
+        while (System.nanoTime() < deadline) {
+            try {
+                if (local.fetchLocal("events", partition, 0, 1, 64).highWatermark() == 5000) return;
+            } catch (IOException ex) { /* peer is starting or recovering */ }
+            Thread.sleep(100);
+        }
+        fail("Replica did not reach 5000 records in partition " + partition);
     }
 
     private static void round(java.util.concurrent.ExecutorService workers, int[] ports, int first,

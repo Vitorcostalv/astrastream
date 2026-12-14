@@ -21,12 +21,9 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: Verify on Linux
-        if: runner.os == 'Linux'
-        run: ./mvnw --batch-mode --no-transfer-progress clean verify
-      - name: Verify on Windows
-        if: runner.os == 'Windows'
-        run: .\mvnw.cmd --batch-mode --no-transfer-progress clean verify
+      # Hosted runners already provide Maven. Avoid an extra distribution download.
+      - name: Compile, test and generate coverage
+        run: mvn --batch-mode --no-transfer-progress clean verify
       - uses: actions/upload-artifact@v4
         if: always()
         with:

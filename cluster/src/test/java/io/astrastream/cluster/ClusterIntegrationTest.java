@@ -44,6 +44,7 @@ class ClusterIntegrationTest {
         private final Set<Integer> isolated = ConcurrentHashMap.newKeySet();
         private final Map<String, AtomicInteger> counts = new ConcurrentHashMap<>();
         private final Map<Integer, Set<Integer>> observedLeaders = new ConcurrentHashMap<>();
+        private final Set<Long> announced = ConcurrentHashMap.newKeySet();
         private boolean chaos;
         private final long seed = 20261214L;
         private final AtomicInteger dropped = new AtomicInteger(), duplicated = new AtomicInteger(), delayed = new AtomicInteger();
@@ -60,6 +61,7 @@ class ClusterIntegrationTest {
             }
             Rpc.Reply response = transport.send();
             if (request instanceof Rpc.Append a && group == 0) {
+                if (a.announcement() && response.success()) announced.add(a.term());
                 observedLeaders.computeIfAbsent(Math.toIntExact(a.term()), ignored -> ConcurrentHashMap.newKeySet()).add(from);
             }
             if (chaos && roll == 6) { duplicated.incrementAndGet(); response = transport.send(); }
@@ -144,6 +146,7 @@ class ClusterIntegrationTest {
                 assertEquals(Status.NOT_LEADER, assertThrows(BrokerException.class,
                         () -> client.fetch("events", 0, 0, 4, 512)).status());
             }
+            assertTrue(f.faults.announced.contains(f.status(leader, 0).term()));
             assertEquals(0, f.write(leader, 0, 101));
             f.verifyEveryNode(0, 101);
             int leader2 = f.leader(1, Set.of(1, 2, 3));
@@ -158,6 +161,7 @@ class ClusterIntegrationTest {
             var remaining = Set.copyOf(f.nodes.keySet());
             int successor = f.leader(0, remaining);
             assertTrue(f.status(successor, 0).term() > term);
+            assertTrue(f.faults.announced.contains(f.status(successor, 0).term()));
             assertEquals(2, f.write(successor, 0, 103));
             f.start(leader);
             f.verifyEveryNode(0, 101, 102, 103);

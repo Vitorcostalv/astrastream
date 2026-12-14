@@ -1,4 +1,4 @@
-name: Storage engine CI
+name: AstraStream CI
 
 on:
   push:
@@ -27,7 +27,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: storage-verification-${{ runner.os }}
+          name: astrastream-verification-${{ runner.os }}
           path: |
             storage-engine/target/surefire-reports/
             storage-engine/target/site/jacoco/
+            broker/target/surefire-reports/
+            broker/target/site/jacoco/

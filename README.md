@@ -52,3 +52,29 @@ try (var store = StorageEngine.open(StorageConfig.defaults(Path.of("data")))) {
 - [Decisões e limites](docs/DECISIONS.md)
 
 [Relatório técnico da Fase 1](docs/PHASE_1_REPORT.md)
+
+## Fase 2: broker TCP local
+
+No primeiro terminal, compile e inicie o servidor:
+
+```sh
+./mvnw clean verify
+java -jar broker/target/broker-0.1.0-SNAPSHOT.jar server --data ./data/broker --port 9092
+```
+
+No segundo terminal:
+
+```sh
+java -jar broker/target/broker-0.1.0-SNAPSHOT.jar ping
+java -jar broker/target/broker-0.1.0-SNAPSHOT.jar topic create payments 3
+java -jar broker/target/broker-0.1.0-SNAPSHOT.jar topic list
+java -jar broker/target/broker-0.1.0-SNAPSHOT.jar produce payments "Pagamento aprovado"
+java -jar broker/target/broker-0.1.0-SNAPSHOT.jar consume payments 0 0 100
+```
+
+Em um tópico novo, o primeiro registro sem chave vai para a partição 0. Em rodadas posteriores, use a partição indicada na confirmação. O consumo retorna `next`, o offset para a próxima leitura. Após parar com **Ctrl+C** e reiniciar com o mesmo diretório, os tópicos e registros confirmados continuam disponíveis. **Não exponha a porta 9092 em rede pública**: a Fase 2 ainda não tem TLS nem autenticação.
+
+- [Arquitetura do broker](docs/BROKER_ARCHITECTURE.md)
+- [Protocolo binário TCP](docs/NETWORK_PROTOCOL.md)
+- [Tópicos, partições e recuperação](docs/TOPICS_AND_PARTITIONS.md)
+- [Relatório técnico da Fase 2](docs/PHASE_2_REPORT.md)

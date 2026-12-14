@@ -5,10 +5,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
-import java.nio.file.Files;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -18,18 +19,19 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ProcessRecoveryTest {
     @TempDir Path dir;
+    private record Child(Process process, StringBuffer transcript, Thread reader) { }
 
     @Test void threeJvmProcessesRecoverWriteWithNoAckAfterLeaderIsKilled() throws Exception {
         var addresses = ClusterIntegrationTest.addresses();
         String peers = String.join(",", addresses.entrySet().stream()
                 .map(e -> e.getKey() + "=127.0.0.1:" + e.getValue().getPort()).toList());
-        Map<Integer, Process> nodes = new HashMap<>();
+        Map<Integer, Child> nodes = new HashMap<>();
         Map<Integer, Integer> ports = new HashMap<>();
         try (var workers = Executors.newSingleThreadExecutor()) {
             try {
                 for (int i = 1; i <= 3; i++) {
                     nodes.put(i, start(i, peers));
-                    ports.put(i, awaitPort(i, nodes.get(i)));
+                    ports.put(i, awaitPort(nodes.get(i)));
                 }
                 int leader = leader(ports);
                 try (var client = new BrokerClient("127.0.0.1", ports.get(leader))) {
@@ -41,7 +43,7 @@ class ProcessRecoveryTest {
                         return assertThrows(IOException.class, () -> client.produce("events", 0, null, new byte[]{2}));
                     }
                 });
-                ClusterIntegrationTest.until(() -> output(leader).contains("QUORUM_AND_APPLICATION 1"));
+                ClusterIntegrationTest.until(() -> nodes.get(leader).transcript().toString().contains("QUORUM_AND_APPLICATION 1"));
                 stop(nodes.remove(leader));
                 ports.remove(leader);
                 assertNotNull(notConfirmedToClient.get(8, TimeUnit.SECONDS));
@@ -54,7 +56,7 @@ class ProcessRecoveryTest {
                     assertEquals(2, c.produce("events", 0, null, new byte[]{3}).offset());
                 }
                 nodes.put(leader, start(leader, peers));
-                ports.put(leader, awaitPort(leader, nodes.get(leader)));
+                ports.put(leader, awaitPort(nodes.get(leader)));
                 var local = new ClusterClient("127.0.0.1", ports.get(leader));
                 ClusterIntegrationTest.until(() -> {
                     try { return local.fetchLocal("events", 0, 0, 10, 2000).highWatermark() == 3; }
@@ -67,7 +69,7 @@ class ProcessRecoveryTest {
                 }
                 System.out.println("process quorum -> forced kill before reply -> successor -> replica recovery; offsets 0,1,2");
             } finally {
-                for (Process node : nodes.values()) stop(node);
+                for (Child node : nodes.values()) stop(node);
             }
         }
     }
@@ -87,30 +89,39 @@ class ProcessRecoveryTest {
         return selected.get();
     }
 
-    private Process start(int node, String peers) throws IOException {
+    private Child start(int node, String peers) throws IOException {
         var java = ProcessHandle.current().info().command().orElseThrow();
         var cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         var builder = new ProcessBuilder(java, "-cp", cp, ProcessProbe.class.getName(), "1")
-                .redirectErrorStream(true).redirectOutput(dir.resolve("process-" + node + ".log").toFile());
+                .redirectErrorStream(true);
         builder.environment().putAll(Map.of("ASTRA_NODE", Integer.toString(node), "ASTRA_PEERS", peers, "ASTRA_DATA",
                 dir.resolve("data-" + node).toString(), "ASTRA_PORT", "0", "ASTRA_HOST", "127.0.0.1",
                 "ASTRA_PEER_BIND", "127.0.0.1", "ASTRA_TOPICS", "events:1", "ASTRA_CLUSTER_KEY", "00".repeat(32)));
-        return builder.start();
+        Process process = builder.start();
+        StringBuffer transcript = new StringBuffer();
+        Thread reader = Thread.ofPlatform().daemon().name("raft-process-transcript-" + node).start(() -> {
+            try (var lines = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                for (String line; (line = lines.readLine()) != null; ) transcript.append(line).append('\n');
+            } catch (IOException ex) {
+                transcript.append("pipe ended: ").append(ex.getMessage()).append('\n');
+            }
+        });
+        return new Child(process, transcript, reader);
     }
 
-    private int awaitPort(int node, Process process) throws Exception {
-        ClusterIntegrationTest.until(() -> !process.isAlive() || output(node).lines().anyMatch(s -> s.startsWith("READY ")));
-        assertTrue(process.isAlive(), () -> output(node));
-        return output(node).lines().filter(s -> s.startsWith("READY ")).findFirst()
+    private int awaitPort(Child child) throws Exception {
+        ClusterIntegrationTest.until(() -> !child.process().isAlive() ||
+                child.transcript().toString().lines().anyMatch(s -> s.startsWith("READY ")));
+        assertTrue(child.process().isAlive(), child.transcript()::toString);
+        return child.transcript().toString().lines().filter(s -> s.startsWith("READY ")).findFirst()
                 .map(s -> Integer.parseInt(s.substring(6))).orElseThrow();
     }
 
-    private String output(int node) {
-        try { return Files.readString(dir.resolve("process-" + node + ".log")); } catch (IOException ex) { return ""; }
-    }
-
-    private static void stop(Process process) throws Exception {
+    private static void stop(Child child) throws Exception {
+        Process process = child.process();
         if (process.isAlive()) process.destroyForcibly();
         assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+        child.reader().join(5000);
+        assertFalse(child.reader().isAlive());
     }
 }

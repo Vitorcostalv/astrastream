@@ -69,6 +69,11 @@ public final class ClusterNode implements Closeable {
 
     ClusterNode(ClusterConfig config, ExchangeFilter filter, java.util.function.LongConsumer afterApplied)
             throws IOException {
+        this(config, filter, afterApplied, (stage, index) -> { });
+    }
+
+    ClusterNode(ClusterConfig config, ExchangeFilter filter, java.util.function.LongConsumer afterApplied,
+                RaftGroup.Observer observer) throws IOException {
         this.config = config;
         this.filter = filter;
         this.afterApplied = afterApplied;
@@ -83,7 +88,7 @@ public final class ClusterNode implements Closeable {
             identity();
             for (int group = 0; group < groupIds.size(); group++) {
                 Path dir = config.directory().resolve("group-" + group);
-                groups.add(new RaftGroup(config.node(), config.timing(), dir));
+                groups.add(new RaftGroup(config.node(), config.timing(), dir, observer));
             }
             peers = new PeerNetwork(config, List.copyOf(groups));
             broker = BrokerServer.startService(BrokerConfig.defaults(config.directory()).bind(config.publicHost(), config.publicPort()),

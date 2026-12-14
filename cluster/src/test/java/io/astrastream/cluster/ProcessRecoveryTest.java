@@ -2,6 +2,8 @@ package io.astrastream.cluster;
 
 import io.astrastream.broker.client.BrokerClient;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
@@ -74,12 +76,213 @@ class ProcessRecoveryTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"LOCAL_DURABLE", "QUORUM_BEFORE_COMMIT", "COMMIT_DURABLE",
+            "PROJECTION_DURABLE", "AFTER_ACK"})
+    void restartAtDurabilityBoundaries(String stage) throws Exception {
+        var addresses = ClusterIntegrationTest.addresses();
+        String peers = String.join(",", addresses.entrySet().stream()
+                .map(e -> e.getKey() + "=127.0.0.1:" + e.getValue().getPort()).toList());
+        Map<Integer, Child> nodes = new HashMap<>();
+        Map<Integer, Integer> ports = new HashMap<>();
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            try {
+                for (int i = 1; i <= 3; i++) {
+                    nodes.put(i, start(i, peers, -1, stage, 1));
+                    ports.put(i, awaitPort(nodes.get(i)));
+                }
+                int original = leader(ports);
+                int port = ports.get(original);
+                try (var client = new BrokerClient("127.0.0.1", port)) {
+                    assertEquals(0, client.produce("events", 0, null, new byte[]{11}).offset());
+                }
+                var client = new ClusterClient("127.0.0.1", port);
+                var status = client.status("events", 0);
+                long index = status.lastIndex() + 1;
+                var root = dir.resolve("data-" + original);
+                java.nio.file.Files.writeString(root.resolve("test-crash-arm"), Long.toString(index));
+                var write = worker.submit(() -> {
+                    try (var c = new BrokerClient("127.0.0.1", port, 2000, 12000, 8 << 20)) {
+                        if (stage.equals("AFTER_ACK")) return c.produce("events", 0, null, new byte[]{22}).offset();
+                        assertThrows(IOException.class, () -> c.produce("events", 0, null, new byte[]{22}));
+                        return -1L;
+                    }
+                });
+                if (stage.equals("AFTER_ACK")) assertEquals(1L, write.get(8, TimeUnit.SECONDS));
+                else ClusterIntegrationTest.until(() -> nodes.get(original).transcript().toString()
+                        .contains("CHECKPOINT " + stage + " " + index));
+                stop(nodes.remove(original));
+                ports.remove(original);
+                java.nio.file.Files.delete(root.resolve("test-crash-arm"));
+                var groupDir = root.resolve("group-0");
+                boolean durableCommit = !stage.equals("LOCAL_DURABLE") && !stage.equals("QUORUM_BEFORE_COMMIT");
+                try (var disk = new RaftDisk(groupDir)) {
+                    assertEquals(index, disk.size());
+                    assertEquals(durableCommit ? index : index - 1, disk.state().commit());
+                }
+                try (var recovered = new RaftGroup(original, ClusterIntegrationTest.TIMING, groupDir)) {
+                    assertEquals(durableCommit ? index : index - 1, recovered.metrics().applied());
+                    var batch = recovered.fetch(false, 0, 10, 512);
+                    assertEquals(durableCommit ? 2 : 1, batch.highWatermark());
+                    assertArrayEquals(new byte[]{11}, batch.records().getFirst().value());
+                    if (durableCommit) assertArrayEquals(new byte[]{22}, batch.records().get(1).value());
+                }
+                if (!stage.equals("AFTER_ACK")) assertEquals(-1L, write.get(8, TimeUnit.SECONDS));
+                int successor = leader(ports);
+                int count = stage.equals("LOCAL_DURABLE") ? 1 : 2;
+                try (var c = new BrokerClient("127.0.0.1", ports.get(successor))) {
+                    var batch = c.fetch("events", 0, 0, 10, 512);
+                    assertEquals(count, batch.highWatermark());
+                    for (int i = 0; i < count; i++) {
+                        assertEquals(i, batch.records().get(i).offset());
+                        assertArrayEquals(new byte[]{(byte) (11 * (i + 1))}, batch.records().get(i).value());
+                    }
+                    assertEquals(count, c.produce("events", 0, null, new byte[]{33}).offset());
+                }
+                nodes.put(original, start(original, peers, -1, "", 1));
+                int restarted = awaitPort(nodes.get(original));
+                var local = new ClusterClient("127.0.0.1", restarted);
+                ClusterIntegrationTest.until(() -> {
+                    try { return local.fetchLocal("events", 0, 0, 10, 512).highWatermark() == count + 1; }
+                    catch (IOException ex) { return false; }
+                });
+                var batch = local.fetchLocal("events", 0, 0, 10, 512);
+                assertEquals(count, batch.records().getLast().offset());
+                assertArrayEquals(new byte[]{33}, batch.records().getLast().value());
+                var done = local.status("events", 0);
+                assertTrue(done.commit() >= index);
+                assertEquals(done.commit(), done.applied());
+                System.out.println("Hard kill: " + stage + "; recovered without duplicate offsets");
+            } finally {
+                for (Child node : nodes.values()) stop(node);
+            }
+        }
+    }
+
+    @Test void tenThousandEventsAcrossTwoPartitionsAndLeaderRestart() throws Exception {
+        var addresses = ClusterIntegrationTest.addresses();
+        String peers = String.join(",", addresses.entrySet().stream()
+                .map(e -> e.getKey() + "=127.0.0.1:" + e.getValue().getPort()).toList());
+        Map<Integer, Child> nodes = new HashMap<>();
+        Map<Integer, Integer> ports = new HashMap<>();
+        var expected = new java.util.concurrent.ConcurrentHashMap<Long, Integer>();
+        var samples = new long[10000];
+        var errors = new AtomicInteger();
+        var timeouts = new AtomicInteger();
+        long started = System.nanoTime();
+        try (var workers = Executors.newFixedThreadPool(8)) {
+            try {
+                for (int i = 1; i <= 3; i++) {
+                    nodes.put(i, start(i, peers, -1, "", 2));
+                    ports.put(i, awaitPort(nodes.get(i)));
+                }
+                int first = leader(ports, 0);
+                int second = leader(ports, 1);
+                round(workers, new int[]{ports.get(first), ports.get(second)}, 0, expected, samples, errors, timeouts);
+                verifyPartition(new ClusterClient("127.0.0.1", ports.get(first)), ports.get(first), 0, 2500, expected, true);
+                long failedAt = System.nanoTime();
+                stop(nodes.remove(first));
+                ports.remove(first);
+                int successor = leader(ports, 0);
+                assertNotEquals(first, successor);
+                try (var c = new BrokerClient("127.0.0.1", ports.get(successor))) {
+                    assertEquals(2500, c.fetch("events", 0, 0, 1, 64).highWatermark());
+                }
+                long recovered = System.nanoTime() - failedAt;
+                int other = leader(ports, 1);
+                round(workers, new int[]{ports.get(successor), ports.get(other)}, 5000, expected, samples, errors, timeouts);
+                verifyPartition(null, ports.get(successor), 0, 5000, expected, true);
+                verifyPartition(null, ports.get(other), 1, 5000, expected, true);
+
+                nodes.put(first, start(first, peers, -1, "", 2));
+                ports.put(first, awaitPort(nodes.get(first)));
+                for (int port : ports.values()) {
+                    var local = new ClusterClient("127.0.0.1", port);
+                    for (int partition = 0; partition < 2; partition++) {
+                        final int p = partition;
+                        ClusterIntegrationTest.until(() -> {
+                            try { return local.fetchLocal("events", p, 0, 1, 64).highWatermark() == 5000; }
+                            catch (IOException ex) { return false; }
+                        });
+                        verifyPartition(local, port, p, 5000, expected, false);
+                    }
+                }
+                assertEquals(10000, expected.size());
+                assertEquals(0, errors.get());
+                assertEquals(0, timeouts.get());
+                java.util.Arrays.sort(samples);
+                double average = java.util.Arrays.stream(samples).average().orElseThrow() / 1e6;
+                System.out.printf(java.util.Locale.ROOT,
+                        "load attempts=10000 acks=%d consumedLogical=10000 replicaRecordsRead=30000 meanMs=%.3f p95Ms=%.3f "
+                                + "p99Ms=%.3f errors=%d timeouts=%d recoveryMs=%.3f totalMs=%.3f%n",
+                        expected.size(), average, samples[9499] / 1e6, samples[9899] / 1e6,
+                        errors.get(), timeouts.get(), recovered / 1e6, (System.nanoTime() - started) / 1e6);
+            } finally {
+                for (Child node : nodes.values()) stop(node);
+            }
+        }
+    }
+
+    private static void round(java.util.concurrent.ExecutorService workers, int[] ports, int first,
+                              Map<Long, Integer> expected, long[] samples, AtomicInteger errors,
+                              AtomicInteger timeouts) throws Exception {
+        var ready = new java.util.concurrent.CountDownLatch(8);
+        var tasks = new java.util.ArrayList<java.util.concurrent.Future<Void>>();
+        for (int worker = 0; worker < 8; worker++) {
+            int lane = worker;
+            tasks.add(workers.submit(() -> {
+                int partition = lane % 2;
+                try (var client = new BrokerClient("127.0.0.1", ports[partition], 3000, 10000, 8 << 20)) {
+                    ready.countDown();
+                    assertTrue(ready.await(10, TimeUnit.SECONDS));
+                    for (int i = first + lane; i < first + 5000; i += 8) {
+                        var value = java.nio.ByteBuffer.allocate(4).putInt(i).array();
+                        long start = System.nanoTime();
+                        long offset = client.produce("events", partition, null, value).offset();
+                        samples[i] = System.nanoTime() - start;
+                        assertNull(expected.putIfAbsent(((long) partition << 32) | offset, i));
+                    }
+                } catch (java.net.SocketTimeoutException ex) {
+                    timeouts.incrementAndGet();
+                    throw ex;
+                } catch (IOException ex) {
+                    errors.incrementAndGet();
+                    throw ex;
+                }
+                return null;
+            }));
+        }
+        for (var task : tasks) task.get(180, TimeUnit.SECONDS);
+    }
+
+    private static void verifyPartition(ClusterClient local, int port, int partition, int count,
+                                        Map<Long, Integer> expected, boolean consistent) throws IOException {
+        try (var broker = consistent ? new BrokerClient("127.0.0.1", port) : null) {
+            for (int start = 0; start < count; ) {
+                var batch = consistent ? broker.fetch("events", partition, start, 256, 32768)
+                        : local.fetchLocal("events", partition, start, 256, 32768);
+                assertEquals(count, batch.highWatermark());
+                assertFalse(batch.records().isEmpty());
+                for (var record : batch.records()) {
+                    assertEquals(start, record.offset());
+                    assertEquals(expected.get(((long) partition << 32) | start),
+                            java.nio.ByteBuffer.wrap(record.value()).getInt());
+                    start++;
+                }
+            }
+        }
+    }
+
     private static int leader(Map<Integer, Integer> ports) throws Exception {
+        return leader(ports, 0);
+    }
+
+    private static int leader(Map<Integer, Integer> ports, int partition) throws Exception {
         var selected = new AtomicInteger();
         ClusterIntegrationTest.until(() -> {
             var leaders = ports.entrySet().stream().filter(e -> {
                 try {
-                    var s = new ClusterClient("127.0.0.1", e.getValue()).status("events", 0);
+                    var s = new ClusterClient("127.0.0.1", e.getValue()).status("events", partition);
                     return s.recentQuorum() && s.role().equals("LEADER");
                 } catch (IOException ex) { return false; }
             }).map(Map.Entry::getKey).toList();
@@ -90,13 +293,17 @@ class ProcessRecoveryTest {
     }
 
     private Child start(int node, String peers) throws IOException {
+        return start(node, peers, 1, "", 1);
+    }
+
+    private Child start(int node, String peers, int hit, String stage, int partitions) throws IOException {
         var java = ProcessHandle.current().info().command().orElseThrow();
         var cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        var builder = new ProcessBuilder(java, "-cp", cp, ProcessProbe.class.getName(), "1")
+        var builder = new ProcessBuilder(java, "-cp", cp, ProcessProbe.class.getName(), Integer.toString(hit), stage)
                 .redirectErrorStream(true);
         builder.environment().putAll(Map.of("ASTRA_NODE", Integer.toString(node), "ASTRA_PEERS", peers, "ASTRA_DATA",
                 dir.resolve("data-" + node).toString(), "ASTRA_PORT", "0", "ASTRA_HOST", "127.0.0.1",
-                "ASTRA_PEER_BIND", "127.0.0.1", "ASTRA_TOPICS", "events:1", "ASTRA_CLUSTER_KEY", "00".repeat(32)));
+                "ASTRA_PEER_BIND", "127.0.0.1", "ASTRA_TOPICS", "events:" + partitions, "ASTRA_CLUSTER_KEY", "00".repeat(32)));
         Process process = builder.start();
         StringBuffer transcript = new StringBuffer();
         Thread reader = Thread.ofPlatform().daemon().name("raft-process-transcript-" + node).start(() -> {

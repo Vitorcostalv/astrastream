@@ -1,0 +1,6 @@
+*
+!deploy/
+!deploy/cluster.Dockerfile
+!cluster/
+!cluster/target/
+!cluster/target/cluster-0.1.0-SNAPSHOT.jar

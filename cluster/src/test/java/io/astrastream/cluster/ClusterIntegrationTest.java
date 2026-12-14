@@ -135,6 +135,24 @@ class ClusterIntegrationTest {
         }
     }
 
+    @Test void blockedPartitionMonitorDoesNotPreventAnotherPartitionFromReplicating() throws Exception {
+        try (var f = new Fixture(2, false)) {
+            int leader = f.leader(1, Set.of(1, 2, 3));
+            int monitorId = System.identityHashCode(f.nodes.get(leader).group("events", 0));
+            var threads = java.lang.management.ManagementFactory.getThreadMXBean();
+            synchronized (f.nodes.get(leader).group("events", 0)) {
+                // Confirm the scheduler is actually queued on partition 0, not merely between ticks.
+                until(() -> Arrays.stream(threads.dumpAllThreads(false, false)).anyMatch(t ->
+                        t.getThreadName().startsWith("astra-raft-tick-")
+                                && t.getThreadState() == Thread.State.BLOCKED
+                                && t.getLockInfo() != null && t.getLockInfo().getIdentityHashCode() == monitorId
+                                && t.getLockOwnerId() == Thread.currentThread().threadId()));
+                assertEquals(0, f.write(leader, 1, 611));
+            }
+            f.verifyEveryNode(1, 611);
+        }
+    }
+
     @Test void realTcpElectionFollowerAndLeaderRecoveryFullRestartAndIndependentPartitions() throws Exception {
         try (var f = new Fixture(2, false)) {
             int leader = f.leader(0, Set.of(1, 2, 3));

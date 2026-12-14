@@ -43,8 +43,7 @@ public final class ClusterNode implements Closeable {
     private final Map<String, AtomicInteger> roundRobin = new ConcurrentHashMap<>();
     private final FileChannel lock;
     private final List<RaftGroup> groups = new ArrayList<>();
-    private final ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(1,
-            Thread.ofPlatform().name("astra-raft-tick-", 0).factory());
+    private final ScheduledThreadPoolExecutor scheduler;
     private final ThreadPoolExecutor outbound = new ThreadPoolExecutor(8, 8, 0, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(32), Thread.ofPlatform().name("astra-peer-tx-", 0).factory());
     private final AtomicBoolean[][] inFlight;
@@ -78,6 +77,10 @@ public final class ClusterNode implements Closeable {
         this.filter = filter;
         this.afterApplied = afterApplied;
         groupIds = config.groupNames();
+        // One periodic task per group, bounded by ClusterConfig.MAX_GROUPS.
+        // A group blocked on durable storage cannot stop another group's tick.
+        scheduler = new ScheduledThreadPoolExecutor(groupIds.size(),
+                Thread.ofPlatform().name("astra-raft-tick-", 0).factory());
         inFlight = new AtomicBoolean[groupIds.size()][4];
         for (var row : inFlight) for (int i = 1; i <= 3; i++) row[i] = new AtomicBoolean();
         Files.createDirectories(config.directory());
@@ -93,7 +96,10 @@ public final class ClusterNode implements Closeable {
             peers = new PeerNetwork(config, List.copyOf(groups));
             broker = BrokerServer.startService(BrokerConfig.defaults(config.directory()).bind(config.publicHost(), config.publicPort()),
                     this::handle);
-            scheduler.scheduleWithFixedDelay(this::tick, 0, config.timing().tickMs(), TimeUnit.MILLISECONDS);
+            for (int i = 0; i < groups.size(); i++) {
+                int group = i;
+                scheduler.scheduleWithFixedDelay(() -> tick(group), 0, config.timing().tickMs(), TimeUnit.MILLISECONDS);
+            }
         } catch (IOException | RuntimeException ex) {
             try { close(); } catch (IOException clean) { ex.addSuppressed(clean); }
             throw ex;
@@ -123,17 +129,15 @@ public final class ClusterNode implements Closeable {
         }
     }
 
-    private void tick() {
+    private void tick(int index) {
         if (closing) return;
-        for (int i = 0; i < groups.size(); i++) {
-            RaftGroup group = groups.get(i);
-            group.tick();
-            for (int peer = 1; peer <= 3; peer++) {
-                if (peer == config.node() || !inFlight[i][peer].compareAndSet(false, true)) continue;
-                Rpc.Request request = group.request(peer);
-                if (request == null) inFlight[i][peer].set(false);
-                else schedule(i, peer, request);
-            }
+        RaftGroup group = groups.get(index);
+        group.tick();
+        for (int peer = 1; peer <= 3; peer++) {
+            if (peer == config.node() || !inFlight[index][peer].compareAndSet(false, true)) continue;
+            Rpc.Request request = group.request(peer);
+            if (request == null) inFlight[index][peer].set(false);
+            else schedule(index, peer, request);
         }
     }
 
@@ -238,7 +242,7 @@ public final class ClusterNode implements Closeable {
         return count;
     }
 
-    private RaftGroup group(String topic, int partition) throws BrokerException {
+    RaftGroup group(String topic, int partition) throws BrokerException {
         int max = partitionCount(topic);
         if (partition < 0 || partition >= max) throw new BrokerException(Status.INVALID_PARTITION, "Invalid cluster partition");
         return groups.get(groupIds.get(topic + "/" + partition));

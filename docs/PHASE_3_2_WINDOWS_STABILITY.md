@@ -1,6 +1,6 @@
 # Fase 3.2: estabilidade no Windows
 
-**Status: investigação.** O PR #3 continua sem merge. A Fase 4 não foi iniciada. Nenhuma regra de consenso, política de persistência, quantidade de clientes/eventos ou prazo de produção foi alterado nesta etapa.
+**Status: bloqueio reproduzido.** O PR #3 continua sem merge. A Fase 4 não foi iniciada. Nenhuma regra de consenso, política de persistência, quantidade de clientes/eventos ou prazo de produção foi alterado nesta etapa.
 
 ## Evidência anterior à instrumentação
 
@@ -13,7 +13,7 @@
 | Componente | Comportamento inspecionado |
 | --- | --- |
 | `PeerNetwork` | Um socket TCP por RPC, com desafio e uma resposta. A recepção usa quatro threads e fila de 28. Sockets recusados pela fila fecham; socket, listener e pool têm caminhos de fechamento. A falha de um socket não encerra o broker. Nenhuma evidência de esgotamento de portas foi encontrada nos logs anteriores. |
-| `ClusterNode` | Um scheduler percorre todas as partições, oito threads de saída, fila de 32, no máximo um RPC em voo por par partição/peer. Uma espera no monitor de uma partição também pode atrasar o agendamento das outras; é uma hipótese a confrontar com a pilha e a duração medidas, não causa confirmada. |
+| `ClusterNode` | Na referência, um scheduler percorre todas as partições; há oito threads de saída, fila de 32, no máximo um RPC em voo por par partição/peer. Uma espera no monitor de uma partição também pode atrasar o agendamento das outras; é uma hipótese a confrontar com a pilha e a duração medidas, não causa confirmada. |
 | `RaftGroup` | Persistência e aplicação ocorrem sob o monitor do grupo. `FileChannel.force`, fila e obtenção do monitor podem compor o tempo da resposta. Um timeout de leitura no emissor não distingue rede lenta de processamento demorado no receptor. |
 | `BrokerServer` | Netty limita a leitura por canal e usa contagem de fila limitada para deslocar operações de serviço do event loop para workers. O event loop programa e devolve a resposta; não há prova de bloqueio de event loop ou deadlock nos resultados anteriores. |
 
@@ -25,6 +25,31 @@ O JFR é ligado apenas nos filhos de carga, com histórico limitado a três minu
 
 `mvn -B -ntp clean verify` executa 1/2/4/8 clientes em cargas diagnósticas de 128 eventos e 10 mil eventos com oito clientes, duas partições e três JVMs independentes. O caso completo executa cinco invocações no Windows e uma no Linux. Cada invocação usa novos diretórios, mantém a troca planejada de líder, e exige ACK, offsets únicos e convergência byte a byte das três réplicas. Uma eleição não planejada que recuse a publicação reprova a execução; o teste não repete a publicação.
 
-## Resultados da rodada instrumentada
+## Resultados da rodada instrumentada de referência
 
-A conclusão requer as cinco execuções Windows, a suíte Linux e o smoke Linux Compose no mesmo commit, ou um registro explícito dos casos que falharem. Os logs do Actions e os relatórios Surefire são a fonte dos resultados; nenhuma aprovação desta rodada é presumida.
+Commit `948ac8e84b71cb6704fab6b2054a900cd7cbd222`, [CI Linux](https://github.com/Vitorcostalv/astrastream/actions/runs/49357257941/job/151894361432) e [CI Windows](https://github.com/Vitorcostalv/astrastream/actions/runs/49357257941/job/151894361699). Java 21.0.13.1+2 LTS, quatro CPUs visíveis nos dois casos, ext4 no Linux e NTFS no Windows.
+
+| SO / execução | ACKs | Resultado | Latência de publicação média / p95 / p99 | Failover até leitura de quorum |
+| --- | ---: | --- | --- | ---: |
+| Linux 1 | 10.000 | 30.000 registros verificados; 106 testes e Compose aprovados | 58,8 / 98,4 / 234,7 ms | 1.766,7 ms |
+| Windows 1 | 150 | Recusa antes da queda; partições em termo 2 na coleta | — | — |
+| Windows 2 | 4.076 | Recusa antes da queda; partições em termo 2 no nó anterior | — | — |
+| Windows 3 | 10.000 | 30.000 registros verificados | 521,0 / 960,7 / 1.456,4 ms | 2.122,9 ms |
+| Windows 4 | 10.000 | 30.000 registros verificados | 555,2 / 1.159,7 / 1.688,5 ms | 2.538,4 ms |
+| Windows 5 | 1.451 | Recusa antes da queda; partição 1 em termo 2, partição 0 em termo 1 | — | — |
+
+As duas execuções completas no Windows não tiveram duplicatas, perda de ACKs ou timeouts de cliente. Nos três casos que falharam, todos os processos estavam vivos, o endpoint de status respondeu e os snapshots registraram zero deadlocks. Não houve convergência final aferida nessas três execuções. Os 27 testes do Storage Engine e os 50 do Broker passaram nos dois sistemas. O Cluster teve 29/29 no Linux e 30/33 no Windows.
+
+As cargas menores confirmaram 128 eventos em todos os casos, sem recusa. p95 no Linux: 54,6 / 70,4 / 39,4 / 52,4 ms com 1 / 2 / 4 / 8 clientes. p95 no Windows: 238,3 / 445,8 / 763,4 / 1.070,6 ms. Os cenários diferem na distribuição entre partições (com um cliente, só a partição 0 recebe eventos); não são uma curva calibrada de saturação.
+
+### Mecanismo observado
+
+Na tentativa Windows 2, às 18:20:19.351 UTC, uma thread de agendamento começou a esperar o monitor em `RaftGroup.tick` por **2.704 ms**. Na mesma janela houve forças duráveis de **1.534 ms** em `RaftDisk.append` e **1.704 ms** na projeção da réplica, além de outro agendador bloqueado por **2.465 ms** em `RaftGroup.request`. Às 18:20:21.384 ocorreu a recusa. O agendamento original é sequencial: não há como o nó despachar as próximas tarefas de outra partição enquanto espera o monitor desta. O contraste Linux apresentou máximo observado de **338 ms** de monitor do scheduler, **355 ms** de força e **359 ms** de leitura de socket. São amostras limitadas e não isolam a causa de latência do NTFS, nem provam que toda eleição seja causada por contenção entre partições.
+
+A medida de rede é tempo total aguardando a resposta do serviço no mesmo host, não latência física de rede. A existência de timeout no emissor não demonstra defeito em sockets.
+
+### Correção pontual e regressão
+
+O teste `blockedPartitionMonitorDoesNotPreventAnotherPartitionFromReplicating` bloqueia o monitor da partição 0 no nó que lidera a partição 1, observa a thread de agendamento efetivamente bloqueada e publica um evento na partição 1. Com o scheduler antigo o quorum não responde a essa publicação. A correção dá a cada partição uma tarefa periódica independente em um pool de tamanho limitado pelo número de partições (máximo de 16). Mantém o atraso fixo por partição, uma única tarefa por grupo, o limite de RPCs em voo, os prazos e todas as escritas duráveis. O teste exige ACK enquanto a primeira partição segue bloqueada e confirma o valor nas três réplicas depois.
+
+Essa correção elimina o bloqueio cruzado demonstrado, não elimina contenção ou disco lento dentro de uma mesma partição. Ainda é necessário obter a bateria Linux/Compose e cinco execuções completas no Windows com a correção; o resultado 2/5 da referência não aprova a fase.

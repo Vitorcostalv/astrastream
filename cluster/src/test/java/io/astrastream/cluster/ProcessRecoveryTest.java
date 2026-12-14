@@ -235,7 +235,7 @@ class ProcessRecoveryTest {
     @ParameterizedTest(name = "10k durable run {0}")
     @MethodSource("completeRuns")
     void tenThousandEventsAcrossTwoPartitionsAndLeaderRestart(int attempt) throws Exception {
-        System.out.printf("full-load run=%d java=%s os=%s fs=%s cpus=%d threads=rx4/tx8/tick1 "
+        System.out.printf("full-load run=%d java=%s os=%s fs=%s cpus=%d threads=rx4/tx8/tick2 "
                         + "tickMs=35 electionMs=1500..3000 peerTimeoutMs=1000%n",
                 attempt, System.getProperty("java.runtime.version"), System.getProperty("os.name"),
                 java.nio.file.Files.getFileStore(dir).type(), Runtime.getRuntime().availableProcessors());

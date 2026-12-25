@@ -1,6 +1,22 @@
 # AstraStream
 
-Plataforma de streaming de eventos escrita do zero em Java. A **Fase 1** entrega o motor local de armazenamento em disco. Não depende de Kafka, banco de dados, serviço externo ou framework no núcleo.
+Plataforma experimental de streaming de eventos escrita do zero em **Java 21**. Implementa armazenamento em disco, protocolo TCP e replicação distribuída por partição usando Raft, sem depender de Kafka ou de banco de dados externo.
+
+## Visão geral
+
+| Módulo | Papel |
+| --- | --- |
+| `storage-engine` | Log persistente segmentado, índices e recuperação de escrita parcial. |
+| `broker` | Servidor TCP, tópicos e partições, com Netty. |
+| `cluster` | Três nós estáticos, eleição e replicação por partição. |
+
+```text
+Cliente TCP -> broker/cluster -> log Raft por partição -> quorum -> Storage Engine
+                  |
+                  +-> standalone: Storage Engine local
+```
+
+**Estado:** a branch `main` entrega as fases 1 a 3. O [relatório da Fase 3](docs/PHASE_3_REPORT.md) documenta 90 testes aprovados na entrega original. O endurecimento sob carga ainda está em avaliação no [PR #3](https://github.com/Vitorcostalv/astrastream/pull/3); o Linux completou a carga de 10 mil eventos, mas a bateria Windows não atingiu o critério de estabilidade. Consulte o [diagnóstico da branch de hardening](https://github.com/Vitorcostalv/astrastream/blob/fix/phase-3-hardening/docs/PHASE_3_2_WINDOWS_STABILITY.md). Não confunda essa validação experimental com garantia de disponibilidade em produção.
 
 ## Fase 1: Storage Engine
 
@@ -9,7 +25,7 @@ Plataforma de streaming de eventos escrita do zero em Java. A **Fase 1** entrega
 - CRC32C para cabeçalho e registro; recuperação de escrita parcial no fim do segmento ativo.
 - Escritas serializadas, leituras simultâneas, trava do diretório e sincronização configurável.
 
-## Executar
+## Executar o motor local
 
 Requer **JDK 21**. O Maven Wrapper baixa a versão fixada do Maven na primeira execução. Sem conta ou serviço pago.
 
@@ -44,7 +60,7 @@ try (var store = StorageEngine.open(StorageConfig.defaults(Path.of("data")))) {
 
 `clean verify` executa os testes e gera relatórios em `storage-engine/target/surefire-reports/` e `storage-engine/target/site/jacoco/`. A CI executa a mesma verificação no Linux e no Windows. O teste de encerramento abrupto usa outro processo Java e confere os registros que ele confirmou. Não simula corte de energia.
 
-É **um único log local**, sem broker de rede, replicação, grupos de consumidores, retenção ou compactação. O uso de rede, a coordenação entre servidores e a interface gráfica ficam para outras fases. Não há meta de desempenho validada; a abertura verifica todos os registros e lotes de registros grandes podem consumir bastante memória. Use lotes pequenos nesses casos.
+O módulo `storage-engine` é **um único log local**; o broker e a replicação pertencem aos módulos das fases 2 e 3. Não há grupos de consumidores, retenção ou compactação. Não há meta de desempenho validada; a abertura verifica todos os registros e lotes de registros grandes podem consumir bastante memória. Use lotes pequenos nesses casos.
 
 - [Arquitetura](docs/ARCHITECTURE.md)
 - [Formato binário](docs/STORAGE_FORMAT.md)
@@ -82,3 +98,11 @@ Em um tópico novo, o primeiro registro sem chave vai para a partição 0. Em ro
 ## Fase 3: cluster Raft
 
 Três nós independentes, com eleição e replicação por partição. O broker standalone da Fase 2 continua funcionando. Para o cluster, use o [guia de Compose e membership](docs/CLUSTER_MEMBERSHIP.md), veja as [garantias e limites](docs/CONSISTENCY_GUARANTEES.md) e consulte o [relatório técnico](docs/PHASE_3_REPORT.md).
+
+### Manutenção e próximos passos
+
+- Execute `./mvnw clean verify` (Windows: `./mvnw.cmd clean verify`) depois de atualizar o Java ou alterar código. Consulte os relatórios Surefire de cada módulo e os logs de CI.
+- Para experimentar replicação, siga o guia de Compose acima em ambiente isolado com três volumes separados e uma chave exclusiva. Pare com `docker compose down`; não use `down -v` em volumes que queira manter.
+- Antes de migrar dados, pare os processos e preserve uma cópia dos diretórios de cada membro, do mapa estático e da chave do cluster em local seguro. Não reutilize volumes entre nós ou altere a configuração de tópicos existente. Não há ferramenta de backup/restauração online validada.
+- Limites: sem TLS ou autenticação de clientes, sem garantia exactly-once, sem snapshots/compactação ou membership dinâmico. Não publique portas na Internet. As verificações simulam falhas de processo e rede, não falta de energia física.
+- Para investigar a próxima fase, use os testes de regressão e resultados do PR #3 como ponto de partida; não declare a fase concluída sem obter a bateria completa no Windows.

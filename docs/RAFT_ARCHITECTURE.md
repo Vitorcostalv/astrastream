@@ -13,3 +13,7 @@ Cada grupo serializa mutações com seu próprio monitor. Trabalhos de disco fic
 ## Diagnóstico
 
 `status HOST PORT TÓPICO PARTIÇÃO` lê a visão local: papel, termo, líder conhecido, índices de commit/aplicação/log, eleições, votos observados ou concedidos, entradas recebidas pelo follower, erros de RPC, última latência de ACK e maior atraso de replicação conhecido no líder. `recentQuorum` indica contato recente bem-sucedido, **não** autoriza uma leitura consistente nem garante disponibilidade futura. Um líder isolado ainda pode aparecer como LEADER no termo antigo, mas não consegue confirmar novas operações.
+
+## Phase 3.1 verification
+
+ANNOUNCE is the first-contact variant of AppendEntries and may be empty or carry entries. It does not bypass prefix checks. Reads and writes still use a fixed majority of two out of three. See the [hardening report](PHASE_3_HARDENING_REPORT.md).

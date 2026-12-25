@@ -34,6 +34,27 @@ class RaftRulesTest {
         }
     }
 
+    @Test void duplicateAcceptedReplyAndDelayedConflictDoNotRegressMatchedIndex() throws Exception {
+        try (var group = new RaftGroup(1, TIMING, dir)) {
+            ClusterIntegrationTest.until(() -> { group.tick(); return group.metrics().role() == CANDIDATE; });
+            long term = group.metrics().term();
+            var vote = group.request(2);
+            group.reply(2, vote, new Rpc.Reply(term, true, 0, 0), 0);
+            var append = (Rpc.Append) group.request(2);
+            var ack = new Rpc.Reply(term, true, append.previous() + append.entries().size(), 0);
+            assertEquals(0, group.metrics().commit());
+            group.reply(2, append, ack, 0);
+            long committed = group.metrics().commit();
+            assertTrue(committed > 0);
+            group.reply(2, append, ack, 0);
+            group.reply(2, append, new Rpc.Reply(term, false, 0, 1), 0);
+            var next = (Rpc.Append) group.request(2);
+            assertEquals(ack.match(), next.previous());
+            assertEquals(committed, group.metrics().commit());
+            assertTrue(next.entries().isEmpty());
+        }
+    }
+
     @Test void distinctCandidatesCannotObtainSameVoteEvenAcrossRestart() throws Exception {
         try (var group = new RaftGroup(1, TIMING, dir)) {
             assertTrue(group.receive(2, new Rpc.Vote(1, 0, 0)).success());

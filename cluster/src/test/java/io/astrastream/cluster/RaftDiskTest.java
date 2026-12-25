@@ -68,6 +68,29 @@ class RaftDiskTest {
         assertThrows(IOException.class, () -> new RaftDisk(dir));
     }
 
+    @Test void durableStateIoFailureHaltsGroupRatherThanAcknowledgingVote() throws Exception {
+        Path state = dir.resolve("term-vote-commit");
+        try (var group = new RaftGroup(1, ClusterConfig.Timing.defaults(), dir)) {
+            byte[] original = Files.readAllBytes(state);
+            Files.delete(state);
+            Files.createDirectory(state);
+            Files.writeString(state.resolve("occupied"), "prevent a file from replacing this directory");
+            try {
+                assertThrows(IOException.class, () -> group.receive(2, new Rpc.Vote(1, 0, 0)));
+                assertNull(group.request(2));
+                assertThrows(IOException.class, () -> group.fetch(false, 0, 1, 128));
+            } finally {
+                Files.delete(state.resolve("occupied"));
+                Files.delete(state);
+                Files.write(state, original);
+            }
+        }
+        try (var recovered = new RaftGroup(1, ClusterConfig.Timing.defaults(), dir)) {
+            assertEquals(0, recovered.metrics().term());
+            assertTrue(recovered.receive(3, new Rpc.Vote(1, 0, 0)).success());
+        }
+    }
+
     @Test void recoversCrashBetweenCommitAndProjectionAndNeverDuplicatesAppliedRecord() throws Exception {
         var commandOne = Projection.command(99, null, new byte[]{1});
         var commandTwo = Projection.command(100, new byte[]{9}, new byte[]{2});

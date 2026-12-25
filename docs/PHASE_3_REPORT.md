@@ -24,3 +24,7 @@ O AstraStream inicia três brokers independentes. Cada grupo Raft elege seu pró
 ## Limites
 
 O código testa cenários de falha específicos: não mede capacidade ou disponibilidade absoluta, não promete resistência a corte de energia e não soluciona falhas bizantinas. Não há API de catálogo dinâmico no cluster, compactação, snapshots, autenticação de clientes, TLS, mudança dinâmica de membership, nem exactly-once. Confira [garantias](CONSISTENCY_GUARANTEES.md) e [execução](CLUSTER_MEMBERSHIP.md). Sem implementação da Fase 4.
+
+## Phase 3.1 verification
+
+The 90 original cases are the Phase 3 baseline; Phase 3.1 adds protocol, recovery, load and storage regressions without removing baseline tests. See the [hardening report](PHASE_3_HARDENING_REPORT.md).
